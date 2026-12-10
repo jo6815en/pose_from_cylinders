@@ -9,6 +9,32 @@ from torchvision import transforms
 from augmentations import build_eval_transform
 
 
+def colmap_transform_to_pose_2d(T_ab):
+    """Convert COLMAP A-to-B transforms to [forward, left, sin(yaw), cos(yaw)].
+
+    Supports a single [4, 4] transform or a batch [B, 4, 4]. Translation is
+    camera B's center expressed in camera A coordinates, not T_ab's translation
+    column directly.
+    """
+    if T_ab.shape[-2:] != (4, 4):
+        raise ValueError(f"Expected COLMAP transform ending in [4, 4], got {tuple(T_ab.shape)}")
+
+    rotation = T_ab[..., :3, :3]
+    camera_b_in_a = -(
+        rotation.transpose(-1, -2) @ T_ab[..., :3, 3].unsqueeze(-1)
+    ).squeeze(-1)
+
+    return torch.stack(
+        [
+            camera_b_in_a[..., 2],
+            -camera_b_in_a[..., 0],
+            0.5 * (rotation[..., 0, 2] - rotation[..., 2, 0]),
+            0.5 * (rotation[..., 0, 0] + rotation[..., 2, 2]),
+        ],
+        dim=-1,
+    )
+
+
 class ForestPairDataset(Dataset):
     """Image-pair dataset for forest sequences and their relative camera poses.
 

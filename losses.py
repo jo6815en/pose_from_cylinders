@@ -254,6 +254,7 @@ def _get_pair_matches(
     pred_vision_b=None,
     target_vision_b=None,
     relative_pose_pred=None,
+    matching_pose=None,
     matching_mode="gt",
     occ_thresh=0.5,
     fov_degrees=90.0,
@@ -273,13 +274,14 @@ def _get_pair_matches(
         return match_a, match_b
 
     if matching_mode == "sinkhorn":
-        if relative_pose_pred is None:
-            raise ValueError("relative_pose_pred krävs när matching_mode='sinkhorn'")
+        pose_for_matching = matching_pose if matching_pose is not None else relative_pose_pred
+        if pose_for_matching is None:
+            raise ValueError("relative_pose_pred or matching_pose is required for Sinkhorn matching")
 
         match_ab = match_sinkhorn_between_views(
             pred_vision_a,
             pred_vision_b,
-            relative_pose_pred,
+            pose_for_matching,
             occ_thresh=occ_thresh,
             fov_degrees=fov_degrees,
         )
@@ -368,6 +370,7 @@ def matched_reprojection_loss_2d(
     pred_vision_b=None,
     target_vision_b=None,
     relative_pose_pred=None,
+    matching_pose=None,
     occ_thresh=0.5,
     fov_degrees=90.0,
     matching_mode="gt",
@@ -382,6 +385,7 @@ def matched_reprojection_loss_2d(
         pred_vision_b,
         target_vision_b,
         relative_pose_pred=relative_pose_pred,
+        matching_pose=matching_pose,
         matching_mode=matching_mode,
         occ_thresh=occ_thresh,
         fov_degrees=fov_degrees,
@@ -796,48 +800,3 @@ def masked_relative_pose_loss_2d(pred_pose, target_pose, pose_valid,
     return relative_pose_loss_2d(pred_pose[valid].float(), target_pose[valid].float(),
                                  t_weight=t_weight, r_weight=r_weight)
 
-def relative_pose_loss_forest(pred_pose, target_T, t_weight=1.0, r_weight=1.0):
-    """
-    pred_pose: [B, 4]
-        [translation_forward, translation_right, sin(yaw), cos(yaw)]
-
-    target_T: [B, 4, 4]
-        T_a_to_b från relative_poses.json.
-
-    Ignorerar translation i Y-led samt pitch och roll.
-    """
-
-    target_translation = target_T[:, :3, 3]
-    target_rotation = target_T[:, :3, :3]
-
-    # Samma koordinatordning som används av forest-funktionerna:
-    # [framåt (Z), åt höger (X)]
-    target_forward = target_translation[:, 2]
-    target_right = target_translation[:, 0]
-
-    # Extrahera endast yaw runt Y-axeln
-    sin_yaw = 0.5 * (
-        target_rotation[:, 0, 2]
-        - target_rotation[:, 2, 0]
-    )
-    cos_yaw = 0.5 * (
-        target_rotation[:, 0, 0]
-        + target_rotation[:, 2, 2]
-    )
-
-    target_pose_2d = torch.stack(
-        [
-            target_forward,
-            target_right,
-            sin_yaw,
-            cos_yaw,
-        ],
-        dim=-1,
-    )
-
-    return relative_pose_loss_2d(
-        pred_pose,
-        target_pose_2d,
-        t_weight=t_weight,
-        r_weight=r_weight,
-    )

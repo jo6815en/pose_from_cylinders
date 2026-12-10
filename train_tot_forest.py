@@ -18,7 +18,7 @@ import time
 import torch
 from torch.utils.data import DataLoader
 from dataset import SceneTwoPairsDataset
-from forest_dataset import ForestPairDataset
+from forest_dataset import ForestPairDataset, colmap_transform_to_pose_2d
 from augmentations import build_train_transform, build_eval_transform
 from model import PairImageCylinderModel
 from metrics import relative_cylinder_errors
@@ -551,6 +551,7 @@ history = {
         "depth_delta_loss",
         "sinkhorn_reprojection_loss",
         "forest_sinkhorn_loss",
+        "forest_pose_loss",
         "sinkhorn_matches_per_sample",
         "pose_loss",
         "translation_loss",
@@ -607,6 +608,7 @@ if resume_checkpoint is not None:
     print(f"Restored history through epoch {START_EPOCH}.")
 
 history.setdefault("forest_sinkhorn_loss", [float("nan")] * len(history.get("epoch", [])))
+history.setdefault("forest_pose_loss", [float("nan")] * len(history.get("epoch", [])))
 history.setdefault("sinkhorn_matches_per_sample", [float("nan")] * len(history.get("epoch", [])))
 history.setdefault("val_sinkhorn_matches_per_sample", [float("nan")] * len(history.get("val_epoch", [])))
 
@@ -654,6 +656,7 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
         "sinkhorn_reprojection": torch.zeros((), device=device),
         "sinkhorn_match_count": torch.zeros((), device=device),
         "forest_sinkhorn": torch.zeros((), device=device),
+        "forest_pose": torch.zeros((), device=device),
         "pose": torch.zeros((), device=device),
         "translation": torch.zeros((), device=device),
         "rotation": torch.zeros((), device=device),
@@ -670,7 +673,8 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
             except StopIteration:
                 forest_iterator = iter(forest_train_loader)
                 forest_batch = next(forest_iterator)
-            img_a_forest, img_b_forest, _ = move_batch_to_device(forest_batch, device)
+            img_a_forest, img_b_forest, forest_T_ab = move_batch_to_device(forest_batch, device)
+            forest_pose_gt = colmap_transform_to_pose_2d(forest_T_ab)
 
         #with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
         with torch.autocast(device_type=device.type, enabled=False):
@@ -753,20 +757,29 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
                     + LAMBDA_SINKHORN * sinkhorn_reproj_loss
                 )
             forest_sinkhorn_loss = pred_vision_a.new_zeros(())
+            forest_pose_loss = pred_vision_a.new_zeros(())
             if forest_batch is not None:
-                forest_pred_a, forest_pred_b, forest_pose = model(
+                forest_pred_a, forest_pred_b, forest_pose, forest_pose_info = model(
                     img_a_forest, img_b_forest, compute_pose=True,
                     matching_mode="predicted", occ_thresh=OCC_THRESH,
+                    return_pose_inputs=True,
+                )
+                forest_pose_loss, _, _ = masked_relative_pose_loss_2d(
+                    forest_pose, forest_pose_gt, forest_pose_info["pose_valid"],
+                    t_weight=1.0, r_weight=1.0,
                 )
                 forest_sinkhorn_loss = matched_reprojection_loss_2d(
                     forest_pred_a.float(), pred_vision_b=forest_pred_b.float(),
                     relative_pose_pred=forest_pose.float(), occ_thresh=OCC_THRESH,
+                    matching_pose=forest_pose_gt.float(),
                     fov_degrees=FOV_DEGREES, matching_mode="sinkhorn",
                 )
-                loss = loss + LAMBDA_SINKHORN * forest_sinkhorn_loss
+                loss = (loss + LAMBDA_POSE * forest_pose_loss
+                        + LAMBDA_SINKHORN * forest_sinkhorn_loss)
         objective = LAMBDA_POSE * pose_total if pose_objective_only else loss
         if forest_batch is not None and pose_objective_only:
-            objective = objective + LAMBDA_SINKHORN * forest_sinkhorn_loss
+            objective = (objective + LAMBDA_POSE * forest_pose_loss
+                         + LAMBDA_SINKHORN * forest_sinkhorn_loss)
         valid_pose = pose_info["pose_valid"] & (pose_ab[:, :2].norm(dim=-1) > 1e-06)
         
         if not pose_objective_only or valid_pose.any() or forest_batch is not None:
@@ -788,6 +801,7 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
             train_totals["sinkhorn_reprojection"] += sinkhorn_reproj_loss.detach()
             train_totals["sinkhorn_match_count"] += sinkhorn_match_count
         train_totals["forest_sinkhorn"] += forest_sinkhorn_loss.detach()
+        train_totals["forest_pose"] += forest_pose_loss.detach()
         train_totals["pose"] += pose_total.detach()
         train_totals["translation"] += t_loss.detach()
         train_totals["rotation"] += r_loss.detach()
@@ -818,6 +832,7 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
         "depth_delta_loss": "depth_delta",
         "sinkhorn_reprojection_loss": "sinkhorn_reprojection",
         "forest_sinkhorn_loss": "forest_sinkhorn",
+        "forest_pose_loss": "forest_pose",
         "sinkhorn_matches_per_sample": "sinkhorn_matches_per_sample",
         "pose_loss": "pose",
         "translation_loss": "translation",

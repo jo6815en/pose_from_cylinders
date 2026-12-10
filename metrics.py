@@ -2,6 +2,7 @@ import torch
 import torch.nn.functional as F
 import numpy as np
 import inspect
+from forest_dataset import colmap_transform_to_pose_2d
 
 @torch.no_grad()
 def pose_errors(pred_pose, gt_pose):
@@ -730,7 +731,7 @@ def evaluate_pose_forest(model, loader, device, predict_pose=None):
     loader returnerar (img_a, img_b, T_ab), där T_ab är [B, 4, 4]
     och mappar kamera A -> kamera B.
 
-    Förutsagd pose: [forward, right, sin(yaw), cos(yaw)].
+    Poseformat: [forward, left, sin(yaw), cos(yaw)].
 
     predict_pose är valfri:
         predict_pose(model, img_a, img_b) -> (pose, pose_valid)
@@ -779,28 +780,7 @@ def evaluate_pose_forest(model, loader, device, predict_pose=None):
         if target_T.ndim != 3 or target_T.shape[1:] != (4, 4):
             raise ValueError("Forest GT måste ha format [B, 4, 4].")
 
-        rotation = target_T[:, :3, :3]
-
-        # T_a_to_b maps points from camera A coordinates to camera B:
-        # p_b = R_ab @ p_a + t_ab. Its translation column is not the
-        # displacement of camera B relative to A. That displacement, in
-        # camera A coordinates, is -R_ab.T @ t_ab.
-        camera_b_in_a = -torch.matmul(
-            rotation.transpose(1, 2), target_T[:, :3, 3].unsqueeze(-1)
-        ).squeeze(-1)
-
-        # Training uses [forward, left] in its cam1-normalized XY frame.
-        # COLMAP camera X points right, so convert camera-A X to model-left
-        # with a sign change. Camera Z points forward.
-        pose_gt = torch.stack(
-            [
-                camera_b_in_a[:, 2],
-                -camera_b_in_a[:, 0],
-                0.5 * (rotation[:, 0, 2] - rotation[:, 2, 0]),
-                0.5 * (rotation[:, 0, 0] + rotation[:, 2, 2]),
-            ],
-            dim=-1,
-        )
+        pose_gt = colmap_transform_to_pose_2d(target_T)
 
         eligible = (
             torch.isfinite(target_T).all(dim=-1).all(dim=-1)
