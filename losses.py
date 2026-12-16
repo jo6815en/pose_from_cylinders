@@ -612,7 +612,7 @@ def relative_pose_loss_2d(pred_pose, target_pose, t_weight=1.0, r_weight=1.0):
 
     t_loss = (1.0 - F.cosine_similarity(pred_t, tgt_t, dim=-1)).mean()
 
-    r_loss = F.mse_loss(pred_r, tgt_r)
+    r_loss = (1.0 - F.cosine_similarity(pred_r, tgt_r, dim=-1)).mean()
 
     total = t_weight * t_loss + r_weight * r_loss
     return total, t_loss, r_loss
