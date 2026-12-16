@@ -28,7 +28,8 @@ from losses import (
     relative_depth_structure_loss,
     matched_depth_delta_loss,
     masked_relative_pose_loss_2d,
-    matched_reprojection_loss_2d
+    matched_reprojection_loss_2d,
+    matched_radius_consistency_loss,
 )
 from pathlib import Path
 import matplotlib.pyplot as plt
@@ -71,6 +72,7 @@ parser.add_argument("--lambda-corr", type=float, default=1.0)
 parser.add_argument("--lambda-depth-delta", type=float, default=0.35)
 parser.add_argument("--lambda-pose", type=float, default=2.0)
 parser.add_argument("--lambda-sinkhorn", type=float, default=0.1)
+parser.add_argument("--lambda-forest-radius", type=float, default=0.1)
 parser.add_argument("--forest-enabled", action=argparse.BooleanOptionalAction, default=True)
 parser.add_argument("--forest-start-epoch", type=int, default=1)
 parser.add_argument("--forest-batch-size", type=int, default=2)
@@ -119,6 +121,7 @@ LAMBDA_POSE = args.lambda_pose
 LAMBDA_DEPTH_DELTA = args.lambda_depth_delta
 LAMBDA_WIDTH = args.lambda_width
 LAMBDA_SINKHORN = args.lambda_sinkhorn
+LAMBDA_FOREST_RADIUS = args.lambda_forest_radius
 
 BEST_MODEL_PATH = str(OUTPUT_DIR / "checkpoints" / "best.pt")
 LATEST_MODEL_PATH = str(OUTPUT_DIR / "checkpoints" / "latest.pt")
@@ -551,6 +554,7 @@ history = {
         "depth_delta_loss",
         "sinkhorn_reprojection_loss",
         "forest_sinkhorn_loss",
+        "forest_radius_loss",
         "forest_pose_loss",
         "sinkhorn_matches_per_sample",
         "pose_loss",
@@ -656,6 +660,7 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
         "sinkhorn_reprojection": torch.zeros((), device=device),
         "sinkhorn_match_count": torch.zeros((), device=device),
         "forest_sinkhorn": torch.zeros((), device=device),
+        "forest_radius": torch.zeros((), device=device),
         "forest_pose": torch.zeros((), device=device),
         "pose": torch.zeros((), device=device),
         "translation": torch.zeros((), device=device),
@@ -757,6 +762,7 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
                     + LAMBDA_SINKHORN * sinkhorn_reproj_loss
                 )
             forest_sinkhorn_loss = pred_vision_a.new_zeros(())
+            forest_radius_loss = pred_vision_a.new_zeros(())
             forest_pose_loss = pred_vision_a.new_zeros(())
             if forest_batch is not None:
                 forest_pred_a, forest_pred_b, forest_pose, forest_pose_info = model(
@@ -774,12 +780,23 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
                     matching_pose=forest_pose_gt.float(),
                     fov_degrees=FOV_DEGREES, matching_mode="sinkhorn",
                 )
+                forest_radius_loss = matched_radius_consistency_loss(
+                    forest_pred_a.float(),
+                    pred_vision_b=forest_pred_b.float(),
+                    relative_pose_pred=forest_pose.float(),
+                    matching_pose=forest_pose_gt.float(),
+                    occ_thresh=OCC_THRESH,
+                    fov_degrees=FOV_DEGREES,
+                    matching_mode="sinkhorn",
+                )
                 loss = (loss + LAMBDA_POSE * forest_pose_loss
-                        + LAMBDA_SINKHORN * forest_sinkhorn_loss)
+                        + LAMBDA_SINKHORN * forest_sinkhorn_loss
+                        + LAMBDA_FOREST_RADIUS * forest_radius_loss)
         objective = LAMBDA_POSE * pose_total if pose_objective_only else loss
         if forest_batch is not None and pose_objective_only:
             objective = (objective + LAMBDA_POSE * forest_pose_loss
-                         + LAMBDA_SINKHORN * forest_sinkhorn_loss)
+                         + LAMBDA_SINKHORN * forest_sinkhorn_loss
+                         + LAMBDA_FOREST_RADIUS * forest_radius_loss)
         valid_pose = pose_info["pose_valid"] & (pose_ab[:, :2].norm(dim=-1) > 1e-06)
         
         if not pose_objective_only or valid_pose.any() or forest_batch is not None:
@@ -801,6 +818,7 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
             train_totals["sinkhorn_reprojection"] += sinkhorn_reproj_loss.detach()
             train_totals["sinkhorn_match_count"] += sinkhorn_match_count
         train_totals["forest_sinkhorn"] += forest_sinkhorn_loss.detach()
+        train_totals["forest_radius"] += forest_radius_loss.detach()
         train_totals["forest_pose"] += forest_pose_loss.detach()
         train_totals["pose"] += pose_total.detach()
         train_totals["translation"] += t_loss.detach()
@@ -832,6 +850,7 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
         "depth_delta_loss": "depth_delta",
         "sinkhorn_reprojection_loss": "sinkhorn_reprojection",
         "forest_sinkhorn_loss": "forest_sinkhorn",
+        "forest_radius_loss": "forest_radius",
         "forest_pose_loss": "forest_pose",
         "sinkhorn_matches_per_sample": "sinkhorn_matches_per_sample",
         "pose_loss": "pose",
@@ -858,6 +877,7 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
         f"| pred-match p={pred_match_probability:.2f} "
         f"(actual {pred_match_batches / max(len(train_loader), 1):.2f})"
         f" | forest_sinkhorn={train_metrics['forest_sinkhorn']:.4f}"
+        f" | forest_radius={train_metrics['forest_radius']:.4f}"
     )
 
     improved = improved_adapt = improved_pose = False
@@ -956,6 +976,8 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
             "lambda_radius": LAMBDA_RADIUS, "occ_thresh": OCC_THRESH,
             "lambda_corr": LAMBDA_CORR, "lambda_depth_delta": LAMBDA_DEPTH_DELTA,
             "lambda_pose": LAMBDA_POSE, "lambda_width": LAMBDA_WIDTH,
+            "lambda_sinkhorn": LAMBDA_SINKHORN,
+            "lambda_forest_radius": LAMBDA_FOREST_RADIUS,
             "pose_embed_dim": POSE_EMBED_DIM, "pose_num_heads": POSE_NUM_HEADS,
             "pose_depth": POSE_DEPTH, "pose_dropout": POSE_DROPOUT,
             "fov_degrees": FOV_DEGREES, "radius_scale": RADIUS_SCALE,
