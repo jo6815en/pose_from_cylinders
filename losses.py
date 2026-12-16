@@ -697,40 +697,6 @@ def matched_depth_delta_loss(
 
     return torch.stack(losses).mean()
 
-def compute_forest_loss(
-    pred_vision_a, pred_vision_b, pred_pose, occ_thresh,
-    lambda_radius, lambda_reproj, lambda_sparsity,
-):
-    forest_radius_cons = matched_radius_consistency_loss(
-        pred_vision_a,
-        pred_vision_b=pred_vision_b,
-        relative_pose_pred=pred_pose,
-        matching_mode="sinkhorn",
-        occ_thresh=occ_thresh,
-    )
-    forest_reproj = matched_reprojection_loss_2d(
-        pred_vision_a,
-        pred_vision_b=pred_vision_b,
-        relative_pose_pred=pred_pose,
-        matching_mode="sinkhorn",
-        occ_thresh=occ_thresh,
-        fov_degrees=90.0,
-    )
-    forest_sparsity = (pred_vision_a[..., 0].mean() + pred_vision_b[..., 0].mean()) / 2.0
-
-    forest_loss = (
-        lambda_radius * forest_radius_cons
-        + lambda_reproj * forest_reproj
-        + lambda_sparsity * forest_sparsity
-    )
-
-    return {
-        "total": forest_loss,
-        "radius_consistency": forest_radius_cons,
-        "reprojection": forest_reproj,
-        "sparsity": forest_sparsity,
-    }
-
 def patch_correspondence_loss(
     corr_a,
     target_a,
