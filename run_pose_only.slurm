@@ -7,7 +7,7 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --gpus=1
 #SBATCH -t 4:00:00
-#SBATCH -J pose_only_new_loss
+#SBATCH -J pose_only_new_data
 #SBATCH -o logs/%x-%j.out
 #SBATCH -e logs/%x-%j.err
 

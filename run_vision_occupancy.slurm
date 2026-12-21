@@ -7,7 +7,7 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --gpus=1
 #SBATCH -t 12:00:00
-#SBATCH -J vision_occupancy_224_2
+#SBATCH -J vision_occupancy_new_data_3
 #SBATCH -o logs/%x-%j.out
 #SBATCH -e logs/%x-%j.err
 
@@ -35,13 +35,11 @@ which python
 python --version
 
 echo "Starting occupancy training..."
-LAMBDA_FOV="${LAMBDA_FOV:-1.0}"
-echo "FOV loss weight: $LAMBDA_FOV"
 srun python -u train_vision.py \
     --stage occupancy \
-    --lambda-fov "$LAMBDA_FOV" \
+    --lambda-fov 1.0 \
     --epochs 200 \
-    --batch-size 16 \
+    --batch-size 8 \
     --lr 5e-4 \
     --img-size 224 \
     --num-workers 4 \
