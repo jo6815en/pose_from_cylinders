@@ -24,7 +24,6 @@ from torch.utils.data import DataLoader
 from dataset import SceneTwoPairsDataset
 from augmentations import build_train_transform, build_eval_transform
 from model import PairImageCylinderModel
-from metrics import relative_cylinder_errors
 from losses import (
     vision_loss,
     patch_correspondence_loss,
@@ -176,8 +175,6 @@ def validate(
         "correspondence": 0.0,
         "depth_structure": 0.0,
         "depth_delta": 0.0,
-        "cylinder_radius_rel_l2": 0.0,
-        "cylinder_position_rel_l2": 0.0,
     }
 
     num_batches = 0
@@ -234,14 +231,6 @@ def validate(
             + fov_loss
         )
 
-        if not occupancy_only:
-            radius_a, position_a = relative_cylinder_errors(
-                pred_vision_a, vision_a, occ_thresh
-            )
-            radius_b, position_b = relative_cylinder_errors(
-                pred_vision_b, vision_b, occ_thresh
-            )
-
         totals["total"] += total_loss.item()
         totals["fov"] += fov_loss.item()
         totals["vision"] += vision_loss_total.item()
@@ -252,13 +241,6 @@ def validate(
         totals["correspondence"] += corr_loss.item()
         totals["depth_structure"] += depth_structure_loss.item()
         totals["depth_delta"] += depth_delta_loss.item()
-        if not occupancy_only:
-            totals["cylinder_radius_rel_l2"] += (
-                0.5 * (radius_a + radius_b)
-            ).item()
-            totals["cylinder_position_rel_l2"] += (
-                0.5 * (position_a + position_b)
-            ).item()
         num_batches += 1
 
     if num_batches == 0:
@@ -466,8 +448,8 @@ def main():
         "val_depth_delta": [],
     }
     if args.occupancy_only:
-        keep = {"epoch", "loss", "vision_loss", "vision_occupancy", "vision_occupancy_weighted",
-                "val_epoch", "val_total", "val_vision", "val_vision_occupancy", "val_vision_occupancy_weighted"}
+        keep = {"epoch", "loss", "fov_loss", "vision_loss", "vision_occupancy", "vision_occupancy_weighted",
+                "val_epoch", "val_total", "val_fov_loss", "val_vision", "val_vision_occupancy", "val_vision_occupancy_weighted"}
         history = {key: values for key, values in history.items() if key in keep}
     best_val_loss = float("inf")
     best_val_vision = float("inf")
@@ -529,7 +511,7 @@ def main():
 
         if args.occupancy_only:
             log = (f"Epoch {epoch} [occupancy]: tot={train_metrics['total']:.4f} | "
-                   f"occ={train_metrics['vision_occupancy']:.4f}")
+                   f"occ={train_metrics['vision_occupancy']:.4f} | fov={train_metrics['fov']:.6f}")
 
         if epoch == 1 or epoch % args.val_interval == 0:
             val_metrics = validate(
@@ -579,7 +561,9 @@ def main():
             if args.occupancy_only:
                 log = (f"Epoch {epoch} [occupancy]: tot={train_metrics['total']:.4f} | "
                        f"occ={train_metrics['vision_occupancy']:.4f} | "
-                       f"val_tot={val_metrics['total']:.4f} | val_occ={val_metrics['vision_occupancy']:.4f}")
+                       f"fov={train_metrics['fov']:.6f} | "
+                       f"val_tot={val_metrics['total']:.4f} | val_occ={val_metrics['vision_occupancy']:.4f} | "
+                       f"val_fov={val_metrics['fov']:.6f}")
             if val_metrics["total"] < best_val_loss:
                 best_val_loss = val_metrics["total"]
 
