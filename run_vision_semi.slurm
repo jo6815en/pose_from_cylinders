@@ -7,7 +7,7 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --gpus=1
 #SBATCH -t 12:00:00
-#SBATCH -J vision_semi
+#SBATCH -J vision_semi_2
 #SBATCH -o logs/%x-%j.out
 #SBATCH -e logs/%x-%j.err
 
@@ -41,10 +41,14 @@ srun python -u train_vision_semi.py \
     --init-checkpoint runs/slurm_vision_geometry_224_2_5658352/checkpoints/best_vision.pt \
     --forest-dir ../data/forestdataset/skrylle \
     --forest-stride 1 \
+    --img-size 224 \
     --epochs 100 \
+    --consistency-warmup-epochs 10 \
+    --consistency-ramp-epochs 50 \
+    --lambda-consistency 1.0 \
     --batch-size 16 \
     --lr 5e-5 \
-    --num-workers 8 \
+    --num-workers 4 \
     --seed 0 \
     --output-dir "$RUN_DIR" \
     2>&1 | tee "$RUN_DIR/train.log"

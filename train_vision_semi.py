@@ -266,10 +266,10 @@ def main():
     if device.type == "cuda": torch.backends.cudnn.benchmark = True
     os.makedirs(os.path.join(args.output_dir, "checkpoints"), exist_ok=True)
 
-    train_dataset = SceneTwoPairsDataset(root_dir=os.path.join(args.data_dir, "valdataset"),
+    train_dataset = SceneTwoPairsDataset(root_dir=os.path.join(args.data_dir, "dataset"),
         image_size=args.img_size, debug=False, return_two_pairs=False,
-        transform=build_train_transform(args.img_size), return_fov=True)
-    val_dataset = SceneTwoPairsDataset(root_dir=os.path.join(args.data_dir, "testdataset"),
+        transform=build_train_transform(args.img_size))
+    val_dataset = SceneTwoPairsDataset(root_dir=os.path.join(args.data_dir, "valdataset"),
         image_size=args.img_size, debug=False, return_two_pairs=False,
         transform=build_eval_transform(args.img_size), return_fov=True, random_pair=False)
     forest_dataset = ForestConsistencyDataset(args.forest_dir, args.img_size, args.forest_stride)

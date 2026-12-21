@@ -7,7 +7,7 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --gpus=1
 #SBATCH -t 24:00:00
-#SBATCH -J train_tot
+#SBATCH -J train_tot_baseline
 #SBATCH -o logs/%x-%j.out
 #SBATCH -e logs/%x-%j.err
 
@@ -38,13 +38,14 @@ python --version
 echo "Starting total fine-tuning..."
 srun python -u train_tot.py \
     --data-dir /nobackup/proj/disk/midlevel_representations/personal/johanna/data \
-    --vision-checkpoint runs/slurm_vision_geometry_new_corr_org_5248241/checkpoints/best_vision.pt \
-    --pose-checkpoint runs/slurm_pose_only_5352176/checkpoints/best.pt \
+    --vision-checkpoint runs/slurm_vision_geometry_224_2_5658352/checkpoints/best_vision.pt \
+    --pose-checkpoint runs/slurm_pose_only_5842490/checkpoints/best.pt \
     --epochs 200 \
     --adapt-epochs 10 \
     --freeze-vision-epoch 70 \
     --pred-match-ramp-epochs 40 \
     --pred-match-max-prob 1.0 \
+    --img-size 224 \
     --batch-size 32 \
     --lr 1e-5 \
     --pose-lr 1e-5 \
