@@ -19,7 +19,7 @@ from torch.utils.data import Dataset, DataLoader
 from torch.nn.utils.rnn import pad_sequence
 
 from dataset import SceneTwoPairsDataset
-from losses import relative_pose_loss_2d
+from losses import relative_pose_loss_2d, fov_regression_loss
 from metrics import evaluate_pose
 from model import MatchedPairPoseModel, matched_tokens, has_distinct_centers
 
@@ -36,8 +36,11 @@ class MatchedCylinderDataset(Dataset):
         stats = dict(original_pairs=len(base), kept_pairs=0, too_few_matches=0,
                      degenerate_centers=0, zero_baseline=0, ambiguous_cylinder_ids=0)
         for index, sample in enumerate(base.samples):
-            pair = sample.pair
-            tokens, ambiguous = matched_tokens(pair['vision1'], pair['vision2'], fov_degrees, occ_thresh)
+            record_a, record_b = random.sample(sample.images, 2)
+            sample_fov = sample.fov_degrees
+            tokens, ambiguous = matched_tokens(
+                record_a['vision'], record_b['vision'], sample_fov, occ_thresh
+            )
             stats['ambiguous_cylinder_ids'] += ambiguous
             if len(tokens) < 2:
                 stats['too_few_matches'] += 1
@@ -45,8 +48,7 @@ class MatchedCylinderDataset(Dataset):
             if not has_distinct_centers(tokens):
                 stats['degenerate_centers'] += 1
                 continue
-            camera_a = pair.get('camera1', sample.scene_camera1)
-            camera_b = pair.get('camera2', sample.scene_camera2)
+            camera_a, camera_b = record_a['camera'], record_b['camera']
             if camera_a is None or camera_b is None:
                 raise ValueError(f'Missing cameras for sample {index}')
             pose = base._relative_pose_2d(camera_a, camera_b)
@@ -55,9 +57,11 @@ class MatchedCylinderDataset(Dataset):
             if pose[:2].norm() <= 1e-6:
                 stats['zero_baseline'] += 1
                 continue
-            self.items.append((torch.from_numpy(tokens), pose, index))
+            self.items.append((torch.from_numpy(tokens), pose,
+                               torch.tensor(sample_fov, dtype=torch.float32), index))
             self.manifest.append(dict(sample_index=index, scene=str(sample.scene_dir),
-                                      image1=str(pair['image1']), image2=str(pair['image2']),
+                                      image1=str(base._image_path(record_a)),
+                                      image2=str(base._image_path(record_b)),
                                       matched_cylinders=len(tokens)))
         stats['kept_pairs'] = len(self.items)
         self.stats = stats
@@ -73,26 +77,30 @@ class MatchedCylinderDataset(Dataset):
 
 
 def collate_pairs(batch):
-    pairs, poses, original_indices = zip(*batch)
+    pairs, poses, fovs, original_indices = zip(*batch)
     lengths = torch.tensor([len(x) for x in pairs])
     padded = pad_sequence(pairs, batch_first=True)
     valid = torch.arange(padded.shape[1]).unsqueeze(0) < lengths.unsqueeze(1)
-    return padded, valid, torch.stack(poses), torch.tensor(original_indices)
+    return padded, valid, torch.stack(poses), torch.stack(fovs), torch.tensor(original_indices)
 
 
 def run_epoch(model, loader, device, optimizer=None):
     model.train(optimizer is not None)
     totals = dict(pose=0., translation=0., rotation=0.)
     n = 0
-    for pairs, valid, target, _ in loader:
-        pairs, valid, target = pairs.to(device), valid.to(device), target.to(device)
+    fov_total_sum = 0.0
+    for pairs, valid, target, fov_target, _ in loader:
+        pairs, valid, target, fov_target = (pairs.to(device), valid.to(device),
+                                            target.to(device), fov_target.to(device))
         
         if optimizer is not None:
             optimizer.zero_grad(set_to_none=True)
         
         with torch.set_grad_enabled(optimizer is not None):
-            pred = model(pairs, valid)
+            pred, pred_fov = model(pairs, valid, return_fov=True)
             loss, t_loss, r_loss = relative_pose_loss_2d(pred, target)
+            fov_loss = fov_regression_loss(pred_fov, fov_target)
+            loss = loss + fov_loss
             
             if not torch.isfinite(loss):
                 raise RuntimeError('Nonfinite pose loss')
@@ -105,11 +113,13 @@ def run_epoch(model, loader, device, optimizer=None):
         
         for key, value in zip(totals, (loss, t_loss, r_loss)):
             totals[key] += value.detach().item() * len(target)
+        fov_total_sum += fov_loss.detach().item() * len(target)
+    totals['fov'] = fov_total_sum / max(n, 1)
     return {key: value / n for key, value in totals.items()}
 
 
 def predict_pose_only_batch(model, batch, device):
-    pairs, valid, target, original_indices = batch
+    pairs, valid, target, _, original_indices = batch
     pred = model(pairs.to(device, non_blocking=True), valid.to(device, non_blocking=True))
     return pred, target, original_indices
 
@@ -179,7 +189,11 @@ def main():
         return loader
 
     if args.eval_only:
-        model.load_state_dict(checkpoint['model_state_dict'], strict=True)
+        load_result = model.load_state_dict(checkpoint['model_state_dict'], strict=False)
+        if load_result.unexpected_keys or set(load_result.missing_keys) - {
+            'fov_head.0.weight', 'fov_head.0.bias', 'fov_head.2.weight', 'fov_head.2.bias'
+        }:
+            raise ValueError(f'Checkpoint/model key mismatch: {load_result}')
         print('Checkpoint epoch:', checkpoint['epoch'])
         loader = make_loader(args.split, False)
         result = evaluate_pose(
@@ -194,8 +208,8 @@ def main():
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.05)
     ckpt_dir = output / 'checkpoints'
     ckpt_dir.mkdir(exist_ok=True)
-    history = {key: [] for key in ('epoch', 'pose', 'translation', 'rotation',
-                                  'val_epoch', 'val_pose', 'val_translation', 'val_rotation')}
+    history = {key: [] for key in ('epoch', 'pose', 'translation', 'rotation', 'fov',
+                                  'val_epoch', 'val_pose', 'val_translation', 'val_rotation', 'val_fov')}
     best = float('inf')
     for epoch in range(1, args.epochs + 1):
         start = time.perf_counter()

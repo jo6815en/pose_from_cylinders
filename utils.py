@@ -212,6 +212,17 @@ def plot_estimated_cylinders_on_images(
         images = [images]
         visions = [visions]
 
+    if isinstance(fov_degrees, (list, tuple, np.ndarray, torch.Tensor)):
+        if torch.is_tensor(fov_degrees):
+            fov_degrees = fov_degrees.detach().cpu().numpy()
+        fovs = np.asarray(fov_degrees, dtype=float).reshape(-1).tolist()
+        if len(fovs) == 1:
+            fovs *= len(images)
+    else:
+        fovs = [float(fov_degrees)] * len(images)
+    if len(fovs) != len(images):
+        raise ValueError("fov_degrees must be a scalar or contain one value per image")
+
     if titles is None:
         titles = [None] * len(images)
 
@@ -227,7 +238,7 @@ def plot_estimated_cylinders_on_images(
     fig, axes = plt.subplots(1, len(images), figsize=figsize, squeeze=False)
     axes = axes[0]
 
-    for ax, img, vision, title in zip(axes, images, visions, titles):
+    for ax, img, vision, title, fov_i in zip(axes, images, visions, titles, fovs):
         img_np = _as_numpy_image(img)
         vision_np = _as_numpy_vision(vision)
 
@@ -252,7 +263,7 @@ def plot_estimated_cylinders_on_images(
                 depth=depth,
                 num_bins=vision_np.shape[0],
                 image_width=width,
-                fov_degrees=fov_degrees,
+                fov_degrees=fov_i,
                 min_width_px=min_width_px,
                 flip_x=flip_x,
             )

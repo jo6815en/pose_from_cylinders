@@ -60,21 +60,16 @@ def check_yaw(cam1, cam2):
 
 
 def bug_check(idx=0):
-    dataset = SceneTwoPairsDataset("dataset", debugg=True)
+    dataset = SceneTwoPairsDataset("dataset", debug=True)
     sample = dataset[idx]
 
     img_a, vision_a, img_b, pose, path_a, path_b, camera1, camera2 = sample
-    raw_pair = dataset.samples[idx].pair
     scene_dir = dataset.samples[idx].scene_dir
 
     print("=== SAMPLE IDENTITY ===")
     print("scene_dir:", scene_dir)
-    print("pair_id:", raw_pair.get("pair_id"))
-    print("image1 path:", raw_pair.get("image1"))
-    print("image2 path:", raw_pair.get("image2"))
-
-    print("\n=== RAW PAIR FROM LOADED JSON ===")
-    print(raw_pair["camera2"])
+    print("image1 path:", path_a)
+    print("image2 path:", path_b)
 
     print("\n=== RETURNED camera2 ===")
     print(camera2)

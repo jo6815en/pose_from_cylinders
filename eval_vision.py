@@ -58,6 +58,7 @@ def main():
         root_dir=Path(args.data_dir) / args.split,
         image_size=cfg.get("img_size", 128),
         return_two_pairs=False,
+        random_pair=False,
     )
     loader = DataLoader(
         dataset,

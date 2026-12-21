@@ -31,9 +31,12 @@ from losses import (
     patch_correspondence_loss,
     relative_depth_structure_loss,
     matched_depth_delta_loss,
-    masked_relative_pose_loss_2d
+    masked_relative_pose_loss_2d,
+    fov_regression_loss,
 )
 from utils import move_batch_to_device
+
+LAMBDA_FOV = 1.0
 
 
 def train_one_epoch(
@@ -81,6 +84,7 @@ def train_one_epoch(
             img_b,
             vision_b,
             pose_ab,
+            fov_target,
         ) = move_batch_to_device(batch, device)
 
         optimizer.zero_grad(set_to_none=True)
@@ -92,7 +96,7 @@ def train_one_epoch(
         ):
             pred_vision_a, pred_vision_b, pred_pose, corr_a, corr_b, pose_info = model(
                     img_a, img_b, return_corr=True, compute_pose=(lambda_pose != 0),
-                    target_vision_a=vision_a, target_vision_b=vision_b, return_pose_inputs=True, occ_thresh=occ_thresh)
+                    target_vision_a=vision_a, target_vision_b=vision_b, target_fov_degrees=fov_target, return_pose_inputs=True, occ_thresh=occ_thresh)
 
             vis_a, occ_a, rad_a, dep_a, width_a = vision_loss(pred_vision_a, vision_a, occ_thresh=occ_thresh, lambda_occ=lambda_occ,
                 lambda_radius=lambda_radius, lambda_depth=1.0, lambda_width=lambda_width)
@@ -102,7 +106,7 @@ def train_one_epoch(
 
             vision_loss_total = 0.5 * ( vis_a + vis_b)
 
-            corr_loss = patch_correspondence_loss(corr_a, vision_a, corr_b, vision_b)
+            corr_loss = patch_correspondence_loss(corr_a, vision_a, corr_b, vision_b, fov_degrees=fov_target)
 
             depth_structure_loss = 0.5 * (relative_depth_structure_loss(pred_vision_a, vision_a,  occ_thresh)
                 + relative_depth_structure_loss(pred_vision_b, vision_b, occ_thresh))
@@ -121,6 +125,9 @@ def train_one_epoch(
                 pose_total = vision_loss_total.new_zeros(())
                 t_loss = vision_loss_total.new_zeros(())
                 r_loss = vision_loss_total.new_zeros(())
+            fov_total = fov_regression_loss(
+                pose_info["estimated_fov_degrees"], fov_target
+            ) if pose_info is not None else vision_loss_total.new_zeros(())
 
             #pose_total, t_loss, r_loss = pose_loss(pred_pose, pose_ab)
 
@@ -130,11 +137,12 @@ def train_one_epoch(
                 + 0.5 * depth_structure_loss
                 + lambda_depth_delta * depth_delta_loss
                 + lambda_pose * pose_total
+                + LAMBDA_FOV * fov_total
             )
 
         # Log the full joint loss for comparison across both phases, but
         # optimize pose alone while adapting to frozen predicted geometry.
-        objective = lambda_pose * pose_total if pose_only else loss
+        objective = (lambda_pose * pose_total + LAMBDA_FOV * fov_total) if pose_only else loss
         valid_pose = pose_info["pose_valid"] & (pose_ab[:, :2].norm(dim=-1) > 1e-6)
         if not pose_only or valid_pose.any():
             scaler.scale(objective).backward()
@@ -207,11 +215,12 @@ def validate(
             img_b,
             vision_b,
             pose_ab,
+            fov_target,
         ) = move_batch_to_device(batch, device)
 
         pred_vision_a, pred_vision_b, pred_pose, corr_a, corr_b, pose_info = model(
                 img_a, img_b, return_corr=True, compute_pose=(lambda_pose != 0),
-                target_vision_a=vision_a, target_vision_b=vision_b, return_pose_inputs=True, occ_thresh=occ_thresh,
+                target_vision_a=vision_a, target_vision_b=vision_b, target_fov_degrees=fov_target, return_pose_inputs=True, occ_thresh=occ_thresh,
                 matching_mode=matching_mode)
 
         vis_a, occ_a, rad_a, dep_a, width_a = vision_loss(pred_vision_a, vision_a, occ_thresh=occ_thresh, lambda_occ=lambda_occ,
@@ -220,7 +229,7 @@ def validate(
             lambda_radius=lambda_radius, lambda_depth=1.0, lambda_width=lambda_width)
         vision_loss_total = 0.5 * (vis_a + vis_b)
 
-        corr_loss = patch_correspondence_loss(corr_a, vision_a, corr_b, vision_b)
+        corr_loss = patch_correspondence_loss(corr_a, vision_a, corr_b, vision_b, fov_degrees=fov_target)
 
         depth_structure_loss = 0.5 * (
             relative_depth_structure_loss(pred_vision_a, vision_a, occ_thresh)
@@ -243,6 +252,9 @@ def validate(
             pose_total = vision_loss_total.new_zeros(())
             t_loss = vision_loss_total.new_zeros(())
             r_loss = vision_loss_total.new_zeros(())
+        fov_total = fov_regression_loss(
+            pose_info["estimated_fov_degrees"], fov_target
+        ) if pose_info is not None else vision_loss_total.new_zeros(())
         
         total_loss = (
             vision_loss_total
@@ -250,16 +262,17 @@ def validate(
             + 0.5 * depth_structure_loss
             + lambda_depth_delta * depth_delta_loss
             + lambda_pose * pose_total
+            + LAMBDA_FOV * fov_total
         )
 
         radius_a, position_a = relative_cylinder_errors(
-            pred_vision_a, vision_a, occ_thresh
+            pred_vision_a, vision_a, occ_thresh, fov_degrees=fov_target
         )
         radius_b, position_b = relative_cylinder_errors(
-            pred_vision_b, vision_b, occ_thresh
+            pred_vision_b, vision_b, occ_thresh, fov_degrees=fov_target
         )
 
-        objective = lambda_pose * pose_total if pose_only else total_loss
+        objective = (lambda_pose * pose_total + LAMBDA_FOV * fov_total) if pose_only else total_loss
         totals["objective"] += objective.item()
         totals["total"] += total_loss.item()
         totals["vision"] += vision_loss_total.item()
@@ -423,6 +436,7 @@ def main():
         debug=False,
         return_two_pairs=False,
         transform=build_train_transform(args.img_size),
+        return_fov=True,
     )
 
     val_dataset = SceneTwoPairsDataset(
@@ -431,6 +445,8 @@ def main():
         debug=False,
         return_two_pairs=False,
         transform=build_eval_transform(args.img_size),
+        return_fov=True,
+        random_pair=False,
     )
 
     train_loader = DataLoader(
@@ -472,7 +488,7 @@ def main():
     ).to(device)
 
     model.load_vision_checkpoint(args.vision_checkpoint)
-    model.pose_head.load_state_dict(pose_saved["model_state_dict"], strict=True)
+    model.load_pose_state_dict_compatible(pose_saved["model_state_dict"])
     print("Loaded vision weights:", args.vision_checkpoint)
     print("Loaded GT-pose weights:", args.pose_checkpoint)
     del pose_saved
@@ -491,7 +507,8 @@ def main():
                          + list(model.corr_decoder.parameters()))
     optimizer = torch.optim.AdamW(
         [{"params": vision_parameters, "lr": args.lr, "name": "vision"},
-         {"params": list(model.pose_head.parameters()), "lr": args.adapt_lr, "name": "pose"}],
+         {"params": list(model.pose_head.parameters()) + list(model.image_fov_head.parameters()),
+          "lr": args.adapt_lr, "name": "pose"}],
         weight_decay=0.05,
     )
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
@@ -507,8 +524,11 @@ def main():
         for key in ("model_state_dict", "optimizer_state_dict", "epoch", "history"):
             if key not in resume_checkpoint:
                 raise ValueError(f"Checkpoint is missing required resume field: {key}")
-        raw_model.load_state_dict(resume_checkpoint["model_state_dict"], strict=True)
-        optimizer.load_state_dict(resume_checkpoint["optimizer_state_dict"])
+        raw_model.load_full_state_dict_compatible(resume_checkpoint["model_state_dict"])
+        try:
+            optimizer.load_state_dict(resume_checkpoint["optimizer_state_dict"])
+        except ValueError as exc:
+            print(f"Optimizer state is incompatible with the new FOV head; starting with a fresh optimizer: {exc}")
         if "scaler_state_dict" in resume_checkpoint:
             scaler.load_state_dict(resume_checkpoint["scaler_state_dict"])
         START_EPOCH = int(resume_checkpoint["epoch"])
@@ -634,7 +654,7 @@ def main():
         for batch in train_loader:
             matching_mode = "predicted" if random.random() < pred_match_probability else "gt"
             pred_match_batches += int(matching_mode == "predicted")
-            img_a, vision_a, img_b, vision_b, pose_ab = move_batch_to_device(batch, device)
+            img_a, vision_a, img_b, vision_b, pose_ab, fov_target = move_batch_to_device(batch, device)
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
                 model_outputs = model(
@@ -643,7 +663,7 @@ def main():
                     return_corr=not pose_objective_only,
                     compute_pose=args.lambda_pose != 0,
                     target_vision_a=vision_a,
-                    target_vision_b=vision_b,
+                    target_vision_b=vision_b, target_fov_degrees=fov_target,
                     return_pose_inputs=True,
                     occ_thresh=args.occ_thresh,
                     matching_mode=matching_mode,
@@ -659,7 +679,10 @@ def main():
                         pose_total = pred_vision_a.new_zeros(())
                         t_loss = pred_vision_a.new_zeros(())
                         r_loss = pred_vision_a.new_zeros(())
-                    loss = args.lambda_pose * pose_total
+                    fov_total = fov_regression_loss(
+                        pose_info["estimated_fov_degrees"], fov_target
+                    )
+                    loss = args.lambda_pose * pose_total + LAMBDA_FOV * fov_total
                 else:
                     pred_vision_a, pred_vision_b, pred_pose, corr_a, corr_b, pose_info = model_outputs
                     vis_a, occ_a, rad_a, dep_a, width_a = vision_loss(
@@ -681,7 +704,7 @@ def main():
                         lambda_width=args.lambda_width,
                     )
                     vision_loss_total = 0.5 * (vis_a + vis_b)
-                    corr_loss = patch_correspondence_loss(corr_a, vision_a, corr_b, vision_b)
+                    corr_loss = patch_correspondence_loss(corr_a, vision_a, corr_b, vision_b, fov_degrees=fov_target)
                     depth_structure_loss = 0.5 * (
                         relative_depth_structure_loss(pred_vision_a, vision_a, args.occ_thresh)
                         + relative_depth_structure_loss(pred_vision_b, vision_b, args.occ_thresh)
@@ -697,14 +720,18 @@ def main():
                         pose_total = pred_vision_a.new_zeros(())
                         t_loss = pred_vision_a.new_zeros(())
                         r_loss = pred_vision_a.new_zeros(())
+                    fov_total = fov_regression_loss(
+                        pose_info["estimated_fov_degrees"], fov_target
+                    )
                     loss = (
                         vision_loss_total
                         + args.lambda_corr * corr_loss
                         + 0.5 * depth_structure_loss
                         + args.lambda_depth_delta * depth_delta_loss
                         + args.lambda_pose * pose_total
+                        + LAMBDA_FOV * fov_total
                     )
-            objective = args.lambda_pose * pose_total if pose_objective_only else loss
+            objective = (args.lambda_pose * pose_total + LAMBDA_FOV * fov_total) if pose_objective_only else loss
             valid_pose = pose_info["pose_valid"] & (pose_ab[:, :2].norm(dim=-1) > 1e-6)
             if not pose_objective_only or valid_pose.any():
                 scaler.scale(objective).backward()

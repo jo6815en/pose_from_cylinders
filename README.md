@@ -49,7 +49,39 @@ valdataset/
 testdataset/
 ```
 
-Each `labels.json` should contain a `pairs` list where each pair has:
+Each `labels.json` can use the scene-based format (recommended):
+
+```json
+{
+  "fov_degrees": 90,
+  "images": [
+    {"image": "images/view_000.png", "vision": [], "camera": {"position": [], "R": []}},
+    {"image": "images/view_001.png", "vision": [], "camera": {"position": [], "R": []}}
+  ]
+}
+```
+
+The dataset has one item per scene and randomly selects two distinct entries
+from `images` each time an item is read. Each image entry contains:
+
+- `image` (also accepts `path`, `filename`, or `image_path`)
+- `vision`
+- `camera` with `position` and `R`
+
+`fov_degrees` is stored per scene. Pass `return_fov=True` to
+`SceneTwoPairsDataset` to append it to each returned sample. Training scripts
+use an image-level FOV estimate in degrees and a normalized squared FOV regression
+loss. `PairImageCylinderModel(..., return_pose_inputs=True)` exposes it as
+`pose_info["estimated_fov_degrees"]`; `predict_pose_and_fov_from_images()` returns
+the predicted pose, predicted FOV, and pose-valid mask together.
+During supervised training, the scene FOV is used for decoder alignment,
+matching, and reprojection geometry. At inference, the FOV head estimates it
+before those geometric steps, so different scene FOVs are handled per sample.
+The older `pairs` format remains supported; its endpoints are flattened into
+scene images. Set `random_pair=False` for repeatable evaluation pairs.
+
+For legacy datasets, each `labels.json` can instead contain a `pairs` list
+where each pair has:
 
 - `image1`, `image2`
 - `vision1`, `vision2`

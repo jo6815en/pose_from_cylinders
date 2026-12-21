@@ -55,7 +55,7 @@ def main():
         radius_scale=float(scale[1]),
         distance_scale=float(scale[2]),
     )
-    model.load_state_dict(state, strict=True)
+    model.load_full_state_dict_compatible(state)
     model.to(device).eval()
 
     # Same deterministic preprocessing as the inference cells in train_tot.ipynb.
@@ -63,6 +63,8 @@ def main():
         root_dir=Path(args.data_dir) / args.split,
         image_size=cfg.get("img_size", 128),
         return_two_pairs=False,
+        return_fov=True,
+        random_pair=False,
     )
     loader = DataLoader(
         dataset,

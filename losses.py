@@ -3,6 +3,32 @@ import math
 import torch
 import torch.nn.functional as F
 
+
+def _batch_fov_radians(fov_degrees, batch_size, device, dtype):
+    fov = torch.as_tensor(fov_degrees, device=device, dtype=dtype).reshape(-1)
+    if fov.numel() == 1:
+        fov = fov.expand(batch_size)
+    if fov.numel() != batch_size or (fov <= 0).any() or (fov >= 180).any():
+        raise ValueError("fov_degrees must contain one value in (0, 180) per sample")
+    return fov * torch.pi / 180.0
+
+
+def fov_regression_loss(pred_fov_degrees, target_fov_degrees, valid=None):
+    """Mean squared FOV error in normalized degree units."""
+    pred = pred_fov_degrees.reshape(-1).float()
+    target = torch.as_tensor(target_fov_degrees, device=pred.device, dtype=pred.dtype).reshape(-1)
+    if pred.shape != target.shape:
+        raise ValueError(f"FOV prediction/target shapes differ: {tuple(pred.shape)} vs {tuple(target.shape)}")
+    error = ((pred - target) / 180.0).square()
+    if valid is not None:
+        valid = torch.as_tensor(valid, device=pred.device, dtype=torch.bool).reshape(-1)
+        if valid.shape != error.shape:
+            raise ValueError("FOV validity mask must have one value per sample")
+        if not valid.any():
+            return pred.new_zeros(())
+        error = error[valid]
+    return error.mean()
+
 def match_sinkhorn_between_views(
     vision_a,
     vision_b,
@@ -27,13 +53,13 @@ def match_sinkhorn_between_views(
     device = vision_a.device
     dtype = vision_a.dtype
 
-    fov = torch.tensor(fov_degrees * torch.pi / 180.0, device=device, dtype=dtype)
-    theta = torch.linspace(-0.5 * fov, 0.5 * fov, N, device=device, dtype=dtype)
+    fov = _batch_fov_radians(fov_degrees, B, device, dtype)
+    theta = fov[:, None] * torch.linspace(-0.5, 0.5, N, device=device, dtype=dtype)[None]
 
     def vision_points_2d(vision):
         depth = vision[..., 2]
-        x = depth * torch.cos(theta).view(1, N)
-        y = depth * torch.sin(theta).view(1, N)
+        x = depth * torch.cos(theta)
+        y = depth * torch.sin(theta)
         return torch.stack([x, y], dim=-1)
 
     def sinkhorn(log_alpha, log_mu, log_nu, n_iters):
@@ -189,8 +215,8 @@ def match_vision_to_target_cylinders(
     device = pred_vision.device
     dtype = pred_vision.dtype
 
-    fov = torch.tensor(fov_degrees * torch.pi / 180.0, device=device, dtype=dtype)
-    theta = torch.linspace(-0.5 * fov, 0.5 * fov, N, device=device, dtype=dtype)
+    fov = _batch_fov_radians(fov_degrees, B, device, dtype)
+    theta = fov[:, None] * torch.linspace(-0.5, 0.5, N, device=device, dtype=dtype)[None]
 
     pred_occ = pred_vision[..., 0]
     pred_rad = pred_vision[..., 1]
@@ -201,8 +227,8 @@ def match_vision_to_target_cylinders(
     tgt_dep = target_vision[..., 2]
     tgt_id = target_vision[..., 3].long()
 
-    x = torch.cos(theta).view(1, N)
-    y = torch.sin(theta).view(1, N)
+    x = torch.cos(theta)
+    y = torch.sin(theta)
 
     pred_pts = torch.stack([pred_dep * x, pred_dep * y], dim=-1)
     tgt_pts = torch.stack([tgt_dep * x, tgt_dep * y], dim=-1)
@@ -405,13 +431,13 @@ def matched_reprojection_loss_2d(
     device = pred_vision_a.device
     dtype = pred_vision_a.dtype
 
-    fov = torch.tensor(fov_degrees * torch.pi / 180.0, device=device, dtype=dtype)
-    theta = torch.linspace(-0.5 * fov, 0.5 * fov, N, device=device, dtype=dtype)
+    fov = _batch_fov_radians(fov_degrees, B, device, dtype)
+    theta = fov[:, None] * torch.linspace(-0.5, 0.5, N, device=device, dtype=dtype)[None]
 
     def vision_points_2d(vision):
         depth = vision[..., 2]
-        x = depth * torch.cos(theta).view(1, N)
-        y = depth * torch.sin(theta).view(1, N)
+        x = depth * torch.cos(theta)
+        y = depth * torch.sin(theta)
         return torch.stack([x, y], dim=-1)
 
     pts_a = vision_points_2d(pred_vision_a)
@@ -711,17 +737,13 @@ def patch_correspondence_loss(
     B, N, D = corr_a.shape
     assert N == 16
 
-    fov = torch.tensor(
-        fov_degrees * torch.pi / 180.0,
-        device=corr_a.device,
-        dtype=corr_a.dtype,
-    )
+    fov = _batch_fov_radians(fov_degrees, B, corr_a.device, corr_a.dtype)
 
     sign = -1.0 if flip_x else 1.0
 
-    def bin_to_col(bin_idx, num_bins):
-        theta = -0.5 * fov + bin_idx.to(corr_a.dtype) / (num_bins - 1) * fov
-        x = 0.5 + sign * 0.5 * torch.tan(theta) / torch.tan(0.5 * fov)
+    def bin_to_col(bin_idx, num_bins, fov_i):
+        theta = -0.5 * fov_i + bin_idx.to(corr_a.dtype) / (num_bins - 1) * fov_i
+        x = 0.5 + sign * 0.5 * torch.tan(theta) / torch.tan(0.5 * fov_i)
         return torch.clamp((x * 16).long(), 0, 15)
 
     losses = []
@@ -746,8 +768,8 @@ def patch_correspondence_loss(
             if match_a.numel() != 1 or match_b.numel() != 1:
                 continue
 
-            col_a = bin_to_col(match_a[0], target_a.shape[1])
-            col_b = bin_to_col(match_b[0], target_b.shape[1])
+            col_a = bin_to_col(match_a[0], target_a.shape[1], fov[b])
+            col_b = bin_to_col(match_b[0], target_b.shape[1], fov[b])
 
             loss_ab = F.cross_entropy(sim_ab[col_a].unsqueeze(0), col_b.view(1))
             loss_ba = F.cross_entropy(sim_ba[col_b].unsqueeze(0), col_a.view(1))

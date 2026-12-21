@@ -19,9 +19,12 @@ from losses import (
     relative_depth_structure_loss,
     matched_depth_delta_loss,
     relative_pose_loss_2d,
-    masked_relative_pose_loss_2d
+    masked_relative_pose_loss_2d,
+    fov_regression_loss,
 )
 from utils import move_batch_to_device
+
+LAMBDA_FOV = 1.0
 
 
 def train_one_epoch(
@@ -58,6 +61,7 @@ def train_one_epoch(
             img_b,
             vision_b,
             pose_ab,
+            fov_target,
         ) = move_batch_to_device(batch, device)
 
         optimizer.zero_grad(set_to_none=True)
@@ -69,7 +73,7 @@ def train_one_epoch(
         ):
             pred_vision_a, pred_vision_b, pred_pose, corr_a, corr_b, pose_info = model(
                     img_a, img_b, return_corr=True, compute_pose=(lambda_pose != 0),
-                    target_vision_a=vision_a, target_vision_b=vision_b, return_pose_inputs=True, occ_thresh=occ_thresh)
+                    target_vision_a=vision_a, target_vision_b=vision_b, target_fov_degrees=fov_target, return_pose_inputs=True, occ_thresh=occ_thresh)
 
             vis_a, *_ = vision_loss(pred_vision_a, vision_a, occ_thresh=occ_thresh, lambda_occ=lambda_occ,
                 lambda_radius=lambda_radius, lambda_depth=1.0, lambda_width=lambda_width)
@@ -79,7 +83,7 @@ def train_one_epoch(
 
             vision_loss_total = 0.5 * ( vis_a + vis_b)
 
-            corr_loss = patch_correspondence_loss(corr_a, vision_a, corr_b, vision_b)
+            corr_loss = patch_correspondence_loss(corr_a, vision_a, corr_b, vision_b, fov_degrees=fov_target)
 
             depth_structure_loss = 0.5 * (relative_depth_structure_loss(pred_vision_a, vision_a,  occ_thresh)
                 + relative_depth_structure_loss(pred_vision_b, vision_b, occ_thresh))
@@ -98,6 +102,9 @@ def train_one_epoch(
                 pose_total = vision_loss_total.new_zeros(())
                 t_loss = vision_loss_total.new_zeros(())
                 r_loss = vision_loss_total.new_zeros(())
+            fov_total = fov_regression_loss(
+                pose_info["estimated_fov_degrees"], fov_target
+            ) if pose_info is not None else vision_loss_total.new_zeros(())
 
             #pose_total, t_loss, r_loss = pose_loss(pred_pose, pose_ab)
 
@@ -107,6 +114,7 @@ def train_one_epoch(
                 + 0.5 * depth_structure_loss
                 + lambda_depth_delta * depth_delta_loss
                 + lambda_pose * pose_total
+                + LAMBDA_FOV * fov_total
             )
 
         scaler.scale(loss).backward()
@@ -164,11 +172,12 @@ def validate(
             img_b,
             vision_b,
             pose_ab,
+            fov_target,
         ) = move_batch_to_device(batch, device)
 
         pred_vision_a, pred_vision_b, pred_pose, corr_a, corr_b, pose_info = model(
                 img_a, img_b, return_corr=True, compute_pose=(lambda_pose != 0),
-                target_vision_a=vision_a, target_vision_b=vision_b, return_pose_inputs=True, occ_thresh=occ_thresh)
+                target_vision_a=vision_a, target_vision_b=vision_b, target_fov_degrees=fov_target, return_pose_inputs=True, occ_thresh=occ_thresh)
 
         vis_a, *_ = vision_loss(pred_vision_a, vision_a, occ_thresh=occ_thresh, lambda_occ=lambda_occ,
             lambda_radius=lambda_radius, lambda_depth=1.0, lambda_width=lambda_width)
@@ -176,7 +185,7 @@ def validate(
             lambda_radius=lambda_radius, lambda_depth=1.0, lambda_width=lambda_width)
         vision_loss_total = 0.5 * (vis_a + vis_b)
 
-        corr_loss = patch_correspondence_loss(corr_a, vision_a, corr_b, vision_b)
+        corr_loss = patch_correspondence_loss(corr_a, vision_a, corr_b, vision_b, fov_degrees=fov_target)
 
         depth_structure_loss = 0.5 * (
             relative_depth_structure_loss(pred_vision_a, vision_a, occ_thresh)
@@ -199,6 +208,9 @@ def validate(
             pose_total = vision_loss_total.new_zeros(())
             t_loss = vision_loss_total.new_zeros(())
             r_loss = vision_loss_total.new_zeros(())
+        fov_total = fov_regression_loss(
+            pose_info["estimated_fov_degrees"], fov_target
+        ) if pose_info is not None else vision_loss_total.new_zeros(())
         
         total_loss = (
             vision_loss_total
@@ -206,13 +218,14 @@ def validate(
             + 0.5 * depth_structure_loss
             + lambda_depth_delta * depth_delta_loss
             + lambda_pose * pose_total
+            + LAMBDA_FOV * fov_total
         )
 
         radius_a, position_a = relative_cylinder_errors(
-            pred_vision_a, vision_a, occ_thresh
+            pred_vision_a, vision_a, occ_thresh, fov_degrees=fov_target
         )
         radius_b, position_b = relative_cylinder_errors(
-            pred_vision_b, vision_b, occ_thresh
+            pred_vision_b, vision_b, occ_thresh, fov_degrees=fov_target
         )
 
         totals["total"] += total_loss.item()
@@ -304,6 +317,7 @@ def main():
         debug=False,
         return_two_pairs=False,
         transform=build_train_transform(args.img_size),
+        return_fov=True,
     )
 
     val_dataset = SceneTwoPairsDataset(
@@ -312,6 +326,8 @@ def main():
         debug=False,
         return_two_pairs=False,
         transform=build_eval_transform(args.img_size),
+        return_fov=True,
+        random_pair=False,
     )
 
     train_loader = DataLoader(

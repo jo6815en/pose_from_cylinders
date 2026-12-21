@@ -4,7 +4,7 @@ import json
 import random
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 import torch
 from PIL import Image
@@ -15,14 +15,13 @@ from torchvision import transforms
 @dataclass(frozen=True)
 class _Sample:
     scene_dir: Path
-    pair: Dict[str, Any]
-    scene_camera1: Optional[Dict[str, Any]]
-    scene_camera2: Optional[Dict[str, Any]]
+    images: List[Dict[str, Any]]
     cylinders: List[Dict[str, Any]]
+    fov_degrees: float
 
 
 class SceneTwoPairsDataset(Dataset):
-    """Dataset for paired cylinder scenes.
+    """Draw two distinct labeled images from each cylinder scene on access.
 
     Default:
         Returns one pair per item:
@@ -40,11 +39,15 @@ class SceneTwoPairsDataset(Dataset):
         shuffle_pairs: bool = False,
         return_two_pairs: bool = False,
         transform=None,
+        return_fov: bool = False,
+        random_pair: bool = True,
     ) -> None:
         self.root_dir = Path(root_dir)
         self.debug = debug
         self.shuffle_pairs = shuffle_pairs
         self.return_two_pairs = return_two_pairs
+        self.return_fov = return_fov
+        self.random_pair = random_pair
 
         if transform is None:
             self.transform = transforms.Compose(
@@ -65,41 +68,59 @@ class SceneTwoPairsDataset(Dataset):
             with open(label_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
 
-            pairs = data.get("pairs", [])
-            if not isinstance(pairs, list) or not pairs:
-                continue
-
-            scene_camera1 = data.get("camera1")
-            scene_camera2 = data.get("camera2")
             cylinders = data.get("cylinders", [])
+            fov = data.get("fov_degrees", data.get("fov", data.get("FOV", 90.0)))
+            if isinstance(fov, dict):
+                fov = fov.get("degrees", fov.get("horizontal", 90.0))
+            fov = float(fov)
 
-            for pair in pairs:
-                if not isinstance(pair, dict):
-                    continue
-                if "image1" not in pair or "image2" not in pair:
-                    continue
-                if "vision1" not in pair or "vision2" not in pair:
-                    continue
+            # New format: one record per image. Accept common names for the
+            # image path and scene-level parallel arrays as well.
+            records = data.get("images")
+            if isinstance(records, list) and records and isinstance(records[0], dict):
+                images = [dict(record) for record in records]
+            else:
+                names = records if isinstance(records, list) else data.get("image_paths", [])
+                visions = data.get("visions", [])
+                cameras = data.get("cameras", [])
+                images = []
+                for i, name in enumerate(names):
+                    images.append({
+                        "image": name,
+                        "vision": visions[i] if i < len(visions) else None,
+                        "camera": cameras[i] if i < len(cameras) else None,
+                    })
 
-                self.samples.append(
-                    _Sample(
-                        scene_dir=scene_dir,
-                        pair=pair,
-                        scene_camera1=scene_camera1,
-                        scene_camera2=scene_camera2,
-                        cylinders=cylinders,
-                    )
-                )
+            # Retain compatibility with the earlier pair-based annotation by
+            # flattening its endpoints into the same per-image representation.
+            if not images:
+                by_name = {}
+                for pair in data.get("pairs", []):
+                    if not isinstance(pair, dict):
+                        continue
+                    for n, v, c in (("image1", "vision1", "camera1"),
+                                    ("image2", "vision2", "camera2")):
+                        if n in pair:
+                            by_name[pair[n]] = {
+                                "image": pair[n], "vision": pair.get(v),
+                                "camera": pair.get(c, data.get(c)),
+                            }
+                images = list(by_name.values())
+
+            images = [im for im in images if self._record_has_fields(im)]
+            if len(images) >= 2:
+                self.samples.append(_Sample(scene_dir, images, cylinders, fov))
 
         if not self.samples:
-            raise ValueError(f"Inga giltiga par hittades i {self.root_dir}")
+            raise ValueError(f"Inga scener med minst två giltiga bilder hittades i {self.root_dir}")
 
         if self.shuffle_pairs:
             random.shuffle(self.samples)
 
-        self.scene_to_indices: Dict[Path, List[int]] = {}
-        for idx, sample in enumerate(self.samples):
-            self.scene_to_indices.setdefault(sample.scene_dir, []).append(idx)
+    @staticmethod
+    def _record_has_fields(record: Dict[str, Any]) -> bool:
+        return (any(k in record for k in ("image", "path", "filename", "image_path"))
+                and "vision" in record and "camera" in record)
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -232,61 +253,44 @@ class SceneTwoPairsDataset(Dataset):
             torch.cos(yaw),
         ])
 
+    @staticmethod
+    def _image_path(record: Dict[str, Any]) -> Any:
+        for key in ("image", "path", "filename", "image_path"):
+            if key in record:
+                return record[key]
+        raise KeyError("Bildpost saknar image/path/filename/image_path")
+
     def _get_pair(self, idx: int):
         sample = self.samples[idx]
-        pair = sample.pair
         scene_dir = sample.scene_dir
-
-        path_a = self._resolve_path(scene_dir, pair["image1"])
-        path_b = self._resolve_path(scene_dir, pair["image2"])
+        record_a, record_b = (
+            random.sample(sample.images, 2) if self.random_pair else sample.images[:2]
+        )
+        path_a = self._resolve_path(scene_dir, self._image_path(record_a))
+        path_b = self._resolve_path(scene_dir, self._image_path(record_b))
 
         img_a = self._load_image(path_a)
         img_b = self._load_image(path_b)
-        vision_a = self._load_vision(pair["vision1"])
-        vision_b = self._load_vision(pair["vision2"])
-
-        camera1 = pair.get("camera1", sample.scene_camera1)
-        camera2 = pair.get("camera2", sample.scene_camera2)
-
-        if camera1 is None or camera2 is None:
-            raise KeyError(
-                "Saknar camera1/camera2 i pair eller scene. Lägg in dem i labels.json."
-            )
+        vision_a = self._load_vision(record_a["vision"])
+        vision_b = self._load_vision(record_b["vision"])
+        camera1, camera2 = record_a["camera"], record_b["camera"]
 
         pose_ab = self._relative_pose_2d(camera1, camera2)
 
-        if self.debug:
-            return (
-                img_a,
-                vision_a,
-                img_b,
-                pose_ab,
-                str(path_a),
-                str(path_b),
-                camera1,
-                camera2,
-            )
-
-        return img_a, vision_a, img_b, vision_b, pose_ab
-
-    def _sample_second_index_same_scene(self, idx: int) -> int:
-        scene_dir = self.samples[idx].scene_dir
-        candidates = self.scene_to_indices[scene_dir]
-
-        if len(candidates) == 1:
-            return idx
-
-        other_candidates = [i for i in candidates if i != idx]
-        return random.choice(other_candidates)
+        result = (
+            (img_a, vision_a, img_b, pose_ab, str(path_a), str(path_b), camera1, camera2)
+            if self.debug else (img_a, vision_a, img_b, vision_b, pose_ab)
+        )
+        if self.return_fov:
+            return (*result, torch.tensor(sample.fov_degrees, dtype=torch.float32))
+        return result
 
     def __getitem__(self, idx: int):
         if not self.return_two_pairs:
             return self._get_pair(idx)
 
-        idx2 = self._sample_second_index_same_scene(idx)
-
         pair1 = self._get_pair(idx)
-        pair2 = self._get_pair(idx2)
+        pair2 = self._get_pair(idx)
 
         if self.debug:
             return pair1, pair2

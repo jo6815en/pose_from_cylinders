@@ -28,6 +28,7 @@ from losses import (
     patch_correspondence_loss,
     relative_depth_structure_loss,
     matched_depth_delta_loss,
+    fov_regression_loss,
     consistency_loss,
     occupancy_entropy,
     topk_agreement_feedback,
@@ -48,12 +49,13 @@ def train_one_epoch(model, loader, forest_loader, optimizer, device, args, scale
                                "occupancy_prior", "occupancy_entropy",
                                "topk_feedback", "topk_mutual_bins",
                                "topk_overlap_fraction",
+                               "fov",
                                "supervised_occ_target",
                                "forest_occ_mean", "forest_occ_active_fraction",
                                "forest_geometry_active_fraction")}
     forest_iter = iter(forest_loader)
     for batch in loader:
-        img_a, vision_a, img_b, vision_b, _pose_ab = move_batch_to_device(batch, device)
+        img_a, vision_a, img_b, vision_b, _pose_ab, fov_target = move_batch_to_device(batch, device)
         try:
             forest_a, forest_b = next(forest_iter)
         except StopIteration:
@@ -64,8 +66,10 @@ def train_one_epoch(model, loader, forest_loader, optimizer, device, args, scale
         optimizer.zero_grad(set_to_none=True)
         with torch.autocast(device_type=device.type, dtype=torch.float16,
                             enabled=(device.type == "cuda")):
-            out = model(img_a, img_b, return_corr=not args.occupancy_only, compute_pose=False)
+            out = model(img_a, img_b, return_corr=not args.occupancy_only, compute_pose=False,
+                        target_fov_degrees=fov_target, return_fov_pred=True)
             pred_a, pred_b = out[:2]
+            fov_loss = fov_regression_loss(out[-1], fov_target)
             if args.occupancy_only:
                 with torch.autocast(device_type=device.type, enabled=False):
                     occ_a = occupancy_supervision_loss(pred_a, vision_a)
@@ -81,7 +85,7 @@ def train_one_epoch(model, loader, forest_loader, optimizer, device, args, scale
                     pred_b, vision_b, args.occ_thresh, args.lambda_occ, args.lambda_radius,
                     args.lambda_depth, args.lambda_width)
                 vis_loss = 0.5 * (va + vb)
-                corr_a, corr_b = out[3:]
+                corr_a, corr_b = out[3:5]
                 corr = patch_correspondence_loss(corr_a, vision_a, corr_b, vision_b,
                                                  temperature=args.temperature)
                 struct = 0.5 * (relative_depth_structure_loss(pred_a, vision_a, args.occ_thresh)
@@ -111,6 +115,7 @@ def train_one_epoch(model, loader, forest_loader, optimizer, device, args, scale
             )
             loss = vis_loss + args.lambda_corr * corr + args.lambda_depth_struct * struct
             loss = (loss + args.lambda_depth_delta * delta
+                    + fov_loss
                     + consistency_weight * consistency
                     + occupancy_prior_weight * occupancy_prior
                     + entropy_weight * entropy
@@ -119,7 +124,7 @@ def train_one_epoch(model, loader, forest_loader, optimizer, device, args, scale
         scaler.scale(loss).backward()
         scaler.step(optimizer)
         scaler.update()
-        values = {"total": loss, "vision": vis_loss,
+        values = {"total": loss, "vision": vis_loss, "fov": fov_loss,
                   "vision_occupancy": 0.5 * (occ_a + occ_b),
                   "vision_radius": 0.5 * (rad_a + rad_b),
                   "vision_depth": 0.5 * (dep_a + dep_b),
@@ -150,12 +155,14 @@ def validate(model, loader, device, args):
     model.eval()
     sums = {k: 0.0 for k in ("total", "vision", "vision_occupancy", "vision_radius",
                              "vision_depth", "vision_width", "correspondence",
-                             "depth_structure", "depth_delta")}
+                             "depth_structure", "depth_delta", "fov")}
     n = 0
     for batch in loader:
-        img_a, vision_a, img_b, vision_b, _ = move_batch_to_device(batch, device)
-        out = model(img_a, img_b, return_corr=not args.occupancy_only, compute_pose=False)
+        img_a, vision_a, img_b, vision_b, _, fov_target = move_batch_to_device(batch, device)
+        out = model(img_a, img_b, return_corr=not args.occupancy_only, compute_pose=False,
+                    return_fov_pred=True)
         pa, pb = out[:2]
+        fov_loss = fov_regression_loss(out[-1], fov_target)
         if args.occupancy_only:
             occ_a = occupancy_supervision_loss(pa, vision_a)
             occ_b = occupancy_supervision_loss(pb, vision_b)
@@ -172,10 +179,10 @@ def validate(model, loader, device, args):
             struct = 0.5 * (relative_depth_structure_loss(pa, vision_a, args.occ_thresh)
                             + relative_depth_structure_loss(pb, vision_b, args.occ_thresh))
             delta = matched_depth_delta_loss(pa, vision_a, pb, vision_b, args.occ_thresh)
-        vals = {"total": vis + args.lambda_corr*corr + args.lambda_depth_struct*struct + args.lambda_depth_delta*delta,
+        vals = {"total": vis + args.lambda_corr*corr + args.lambda_depth_struct*struct + args.lambda_depth_delta*delta + fov_loss,
                 "vision": vis, "vision_occupancy": 0.5*(occ_a+occ_b), "vision_radius": 0.5*(ra+rb),
                 "vision_depth": 0.5*(da+db), "vision_width": 0.5*(wa+wb), "correspondence": corr,
-                "depth_structure": struct, "depth_delta": delta}
+                "depth_structure": struct, "depth_delta": delta, "fov": fov_loss}
         for key, value in vals.items(): sums[key] += value.item()
         n += 1
     if not n:
@@ -261,10 +268,10 @@ def main():
 
     train_dataset = SceneTwoPairsDataset(root_dir=os.path.join(args.data_dir, "valdataset"),
         image_size=args.img_size, debug=False, return_two_pairs=False,
-        transform=build_train_transform(args.img_size))
+        transform=build_train_transform(args.img_size), return_fov=True)
     val_dataset = SceneTwoPairsDataset(root_dir=os.path.join(args.data_dir, "testdataset"),
         image_size=args.img_size, debug=False, return_two_pairs=False,
-        transform=build_eval_transform(args.img_size))
+        transform=build_eval_transform(args.img_size), return_fov=True, random_pair=False)
     forest_dataset = ForestConsistencyDataset(args.forest_dir, args.img_size, args.forest_stride)
     
     loader_kwargs = dict(batch_size=args.batch_size, num_workers=args.num_workers,

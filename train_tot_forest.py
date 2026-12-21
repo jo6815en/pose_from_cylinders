@@ -30,6 +30,7 @@ from losses import (
     masked_relative_pose_loss_2d,
     matched_reprojection_loss_2d,
     matched_radius_consistency_loss,
+    fov_regression_loss,
 )
 from pathlib import Path
 import matplotlib.pyplot as plt
@@ -118,6 +119,7 @@ LAMBDA_RADIUS = args.lambda_radius
 OCC_THRESH = args.occ_thresh
 LAMBDA_CORR = args.lambda_corr
 LAMBDA_POSE = args.lambda_pose
+LAMBDA_FOV = 1.0
 LAMBDA_DEPTH_DELTA = args.lambda_depth_delta
 LAMBDA_WIDTH = args.lambda_width
 LAMBDA_SINKHORN = args.lambda_sinkhorn
@@ -244,6 +246,7 @@ train_dataset = SceneTwoPairsDataset(
     debug=False,
     return_two_pairs=False,
     transform=build_train_transform(IMG_SIZE),
+    return_fov=True,
 )
 
 val_dataset = SceneTwoPairsDataset(
@@ -252,6 +255,8 @@ val_dataset = SceneTwoPairsDataset(
     debug=False,
     return_two_pairs=False,
     transform=build_eval_transform(IMG_SIZE),
+    return_fov=True,
+    random_pair=False,
 )
 
 train_loader = DataLoader(
@@ -297,7 +302,7 @@ model = PairImageCylinderModel(
 
 model.load_vision_checkpoint(VISION_CHECKPOINT)
 
-model.pose_head.load_state_dict(pose_saved["model_state_dict"], strict=True)
+model.load_pose_state_dict_compatible(pose_saved["model_state_dict"])
 
 print("Loaded vision weights:", VISION_CHECKPOINT)
 print("Loaded GT-pose weights:", POSE_CHECKPOINT)
@@ -317,7 +322,8 @@ vision_parameters = (
 optimizer = torch.optim.AdamW(
     [
         {"params": vision_parameters, "lr": LEARNING_RATE, "name": "vision"},
-        {"params": list(model.pose_head.parameters()), "lr": ADAPT_LEARNING_RATE, "name": "pose"},
+        {"params": list(model.pose_head.parameters()) + list(model.image_fov_head.parameters()),
+         "lr": ADAPT_LEARNING_RATE, "name": "pose"},
     ],
     weight_decay=0.05,
 )
@@ -335,8 +341,11 @@ if RESUME_TRAINING:
     for key in ("model_state_dict", "optimizer_state_dict", "epoch", "history"):
         if key not in resume_checkpoint:
             raise ValueError(f"Checkpoint is missing required resume field: {key}")
-    raw_model.load_state_dict(resume_checkpoint["model_state_dict"], strict=True)
-    optimizer.load_state_dict(resume_checkpoint["optimizer_state_dict"])
+    raw_model.load_full_state_dict_compatible(resume_checkpoint["model_state_dict"])
+    try:
+        optimizer.load_state_dict(resume_checkpoint["optimizer_state_dict"])
+    except ValueError as exc:
+        print(f"Optimizer state is incompatible with the new FOV head; starting with a fresh optimizer: {exc}")
     if "scaler_state_dict" in resume_checkpoint:
         scaler.load_state_dict(resume_checkpoint["scaler_state_dict"])
     START_EPOCH = int(resume_checkpoint["epoch"])
@@ -429,14 +438,14 @@ def validate(
     num_batches = 0
     total_sinkhorn_matches = torch.zeros((), device=device)
     for batch in loader:
-        img_a, vision_a, img_b, vision_b, pose_ab = move_batch_to_device(batch, device)
+        img_a, vision_a, img_b, vision_b, pose_ab, fov_target = move_batch_to_device(batch, device)
         pred_vision_a, pred_vision_b, pred_pose, corr_a, corr_b, pose_info = model(
             img_a,
             img_b,
             return_corr=True,
             compute_pose=lambda_pose != 0,
             target_vision_a=vision_a,
-            target_vision_b=vision_b,
+            target_vision_b=vision_b, target_fov_degrees=fov_target,
             return_pose_inputs=True,
             occ_thresh=occ_thresh,
             matching_mode=matching_mode,
@@ -462,7 +471,7 @@ def validate(
         )
         vision_loss_total = 0.5 * (vis_a + vis_b)
 
-        corr_loss = patch_correspondence_loss(corr_a, vision_a, corr_b, vision_b)
+        corr_loss = patch_correspondence_loss(corr_a, vision_a, corr_b, vision_b, fov_degrees=fov_target)
         
         depth_structure_loss = 0.5 * (
             relative_depth_structure_loss(pred_vision_a, vision_a, occ_thresh)
@@ -476,7 +485,7 @@ def validate(
                 pred_vision_b=pred_vision_b.float(),
                 relative_pose_pred=pred_pose.float(),
                 occ_thresh=occ_thresh,
-                fov_degrees=FOV_DEGREES,
+                fov_degrees=fov_target,
                 matching_mode="sinkhorn",
                 return_match_count=True,
             )
@@ -492,6 +501,9 @@ def validate(
             pose_total = vision_loss_total.new_zeros(())
             t_loss = vision_loss_total.new_zeros(())
             r_loss = vision_loss_total.new_zeros(())
+        fov_total = fov_regression_loss(
+            pose_info["estimated_fov_degrees"], fov_target
+        )
 
         total_loss = (
             vision_loss_total
@@ -499,11 +511,12 @@ def validate(
             + 0.5 * depth_structure_loss
             + lambda_depth_delta * depth_delta_loss
             + lambda_pose * pose_total
+            + LAMBDA_FOV * fov_total
             + lambda_sinkhorn * sinkhorn_reproj_loss
         )
-        radius_a, position_a = relative_cylinder_errors(pred_vision_a, vision_a, occ_thresh)
-        radius_b, position_b = relative_cylinder_errors(pred_vision_b, vision_b, occ_thresh)
-        objective = lambda_pose * pose_total if pose_only else total_loss
+        radius_a, position_a = relative_cylinder_errors(pred_vision_a, vision_a, occ_thresh, fov_degrees=fov_target)
+        radius_b, position_b = relative_cylinder_errors(pred_vision_b, vision_b, occ_thresh, fov_degrees=fov_target)
+        objective = (lambda_pose * pose_total + LAMBDA_FOV * fov_total) if pose_only else total_loss
 
         totals["objective"] += objective.detach()
         totals["total"] += total_loss.detach()
@@ -669,7 +682,7 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
     for batch in train_loader:
         matching_mode = "predicted" if random.random() < pred_match_probability else "gt"
         pred_match_batches += int(matching_mode == "predicted")
-        img_a, vision_a, img_b, vision_b, pose_ab = move_batch_to_device(batch, device)
+        img_a, vision_a, img_b, vision_b, pose_ab, fov_target = move_batch_to_device(batch, device)
         optimizer.zero_grad(set_to_none=True)
         forest_batch = None
         if FOREST_ENABLED and epoch >= FOREST_START_EPOCH:
@@ -689,7 +702,7 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
                 return_corr=not pose_objective_only,
                 compute_pose=LAMBDA_POSE != 0,
                 target_vision_a=vision_a,
-                target_vision_b=vision_b,
+                target_vision_b=vision_b, target_fov_degrees=fov_target,
                 return_pose_inputs=True,
                 occ_thresh=OCC_THRESH,
                 matching_mode=matching_mode,
@@ -709,7 +722,11 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
                     pose_total = pred_vision_a.new_zeros(())
                     t_loss = pred_vision_a.new_zeros(())
                     r_loss = pred_vision_a.new_zeros(())
+                fov_total = fov_regression_loss(
+                    pose_info["estimated_fov_degrees"], fov_target
+                )
                 loss = LAMBDA_POSE * pose_total
+                loss = loss + LAMBDA_FOV * fov_total
             else:
                 vis_a, occ_a, rad_a, dep_a, width_a = vision_loss(
                     pred_vision_a,
@@ -731,7 +748,7 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
                 )
                 vision_loss_total = 0.5 * (vis_a + vis_b)
 
-                corr_loss = patch_correspondence_loss(corr_a, vision_a, corr_b, vision_b)
+                corr_loss = patch_correspondence_loss(corr_a, vision_a, corr_b, vision_b, fov_degrees=fov_target)
 
                 depth_structure_loss = 0.5 * (
                     relative_depth_structure_loss(pred_vision_a, vision_a, OCC_THRESH)
@@ -749,6 +766,9 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
                     pose_total = pred_vision_a.new_zeros(())
                     t_loss = pred_vision_a.new_zeros(())
                     r_loss = pred_vision_a.new_zeros(())
+                fov_total = fov_regression_loss(
+                    pose_info["estimated_fov_degrees"], fov_target
+                )
                 # Sinkhorn reprojection is applied to forest pairs below only.
                 sinkhorn_reproj_loss = pred_vision_a.new_zeros(())
                 sinkhorn_match_count = 0
@@ -759,6 +779,7 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
                     + 0.5 * depth_structure_loss
                     + LAMBDA_DEPTH_DELTA * depth_delta_loss
                     + LAMBDA_POSE * pose_total
+                    + LAMBDA_FOV * fov_total
                     + LAMBDA_SINKHORN * sinkhorn_reproj_loss
                 )
             forest_sinkhorn_loss = pred_vision_a.new_zeros(())
@@ -792,7 +813,7 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
                 loss = (loss + LAMBDA_POSE * forest_pose_loss
                         + LAMBDA_SINKHORN * forest_sinkhorn_loss
                         + LAMBDA_FOREST_RADIUS * forest_radius_loss)
-        objective = LAMBDA_POSE * pose_total if pose_objective_only else loss
+        objective = (LAMBDA_POSE * pose_total + LAMBDA_FOV * fov_total) if pose_objective_only else loss
         if forest_batch is not None and pose_objective_only:
             objective = (objective + LAMBDA_POSE * forest_pose_loss
                          + LAMBDA_SINKHORN * forest_sinkhorn_loss

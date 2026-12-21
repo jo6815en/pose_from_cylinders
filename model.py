@@ -226,7 +226,7 @@ class CylinderDecoder(nn.Module):
 
         nn.init.trunc_normal_(self.queries, std=0.02)
 
-    def _aligned_image_features(self, patches):
+    def _aligned_image_features(self, patches, fov_degrees=None):
         B, P, D = patches.shape
         assert P == self.grid_h * self.grid_w
 
@@ -241,27 +241,25 @@ class CylinderDecoder(nn.Module):
         dtype = patches.dtype
         device = patches.device
 
-        fov = torch.tensor(
-            self.fov_degrees * torch.pi / 180.0,
-            device=device,
-            dtype=dtype,
-        )
+        if fov_degrees is None:
+            fov_degrees = self.fov_degrees
+        fov = torch.as_tensor(fov_degrees, device=device, dtype=dtype).reshape(-1)
+        if fov.numel() == 1:
+            fov = fov.expand(B)
+        if fov.numel() != B or (fov <= 0).any() or (fov >= 180).any():
+            raise ValueError("fov_degrees must contain one value in (0, 180) per image")
+        fov = fov * torch.pi / 180.0
 
         # Angle for each cylinder bin
-        theta = torch.linspace(
-            -0.5 * fov,
-            0.5 * fov,
-            self.num_bins,
-            device=device,
-            dtype=dtype,
-        )
+        bin_fraction = torch.linspace(-0.5, 0.5, self.num_bins, device=device, dtype=dtype)
+        theta = fov[:, None] * bin_fraction[None, :]
 
         # Cylinder angle -> image x
         x = (
             0.5
             + 0.5
             * torch.tan(theta)
-            / torch.tan(0.5 * fov)
+            / torch.tan(0.5 * fov[:, None])
         )
 
         # Nearest image column for each cylinder bin
@@ -276,7 +274,8 @@ class CylinderDecoder(nn.Module):
         #
         # local_patches:
         # [B, num_bins, grid_h, D]
-        local_patches = patch_grid[:, :, col, :].permute(
+        gather_idx = col[:, None, :, None].expand(B, self.grid_h, self.num_bins, D)
+        local_patches = torch.gather(patch_grid, 2, gather_idx).permute(
             0, 2, 1, 3
         )
 
@@ -303,11 +302,11 @@ class CylinderDecoder(nn.Module):
 
         return torch.exp(log_depth)
 
-    def forward(self, patches, return_features=False):
+    def forward(self, patches, return_features=False, fov_degrees=None):
         B = patches.shape[0]
 
         # Explicit visuell feature för rätt spatial position.
-        aligned = self._aligned_image_features(patches)
+        aligned = self._aligned_image_features(patches, fov_degrees=fov_degrees)
 
         # Learned bin-query + spatialt alignad bildinformation.
         q = self.queries.expand(B, -1, -1) + aligned
@@ -536,11 +535,24 @@ def predicted_bin_matches(vision_a, vision_b, corr_a, corr_b, **kwargs):
         raise ValueError('Expected batched vision and descriptor tensors')
     if not (len(vision_a) == len(vision_b) == len(corr_a) == len(corr_b)):
         raise ValueError('Matching batch sizes must agree')
+    fov_values = kwargs.pop("fov_degrees", 90.0)
+    if torch.is_tensor(fov_values):
+        fov_values = fov_values.detach().float().reshape(-1).cpu().tolist()
+    elif isinstance(fov_values, (list, tuple, np.ndarray)):
+        fov_values = np.asarray(fov_values, dtype=float).reshape(-1).tolist()
+    else:
+        fov_values = [float(fov_values)] * len(vision_a)
+    if len(fov_values) != len(vision_a):
+        raise ValueError("fov_degrees must contain one value per batch item")
     arrays = [v.detach().float().cpu().numpy()
               for v in (vision_a, vision_b, corr_a, corr_b)]
-    return [torch.as_tensor(_predicted_bin_matches_numpy(a, b, da, db, **kwargs),
-                            device=vision_a.device, dtype=torch.long)
-            for a, b, da, db in zip(*arrays)]
+    return [
+        torch.as_tensor(
+            _predicted_bin_matches_numpy(a, b, da, db, fov_degrees=fov, **kwargs),
+            device=vision_a.device, dtype=torch.long,
+        )
+        for a, b, da, db, fov in zip(*arrays, fov_values)
+    ]
 
 
 def pack_matched_pairs(vision_a, vision_b, matches, fov_degrees=90.):
@@ -552,11 +564,16 @@ def pack_matched_pairs(vision_a, vision_b, matches, fov_degrees=90.):
     if len(matches) != len(vision_a) or len(vision_a) != len(vision_b):
         raise ValueError('Batch sizes do not match')
     device = vision_a.device
-    half = math.radians(fov_degrees) / 2
-    theta_a = torch.linspace(-half, half, vision_a.shape[1], device=device, dtype=torch.float32)
-    theta_b = torch.linspace(-half, half, vision_b.shape[1], device=device, dtype=torch.float32)
+    fovs = torch.as_tensor(fov_degrees, device=device, dtype=torch.float32).reshape(-1)
+    if fovs.numel() == 1:
+        fovs = fovs.expand(len(vision_a))
+    if fovs.numel() != len(vision_a) or (fovs <= 0).any() or (fovs >= 180).any():
+        raise ValueError("fov_degrees must contain one value in (0, 180) per sample")
     tokens, indices, lengths = [], [], []
     for batch_i, pairs in enumerate(matches):
+        half = torch.deg2rad(fovs[batch_i]) / 2
+        theta_a = torch.linspace(-half, half, vision_a.shape[1], device=device, dtype=torch.float32)
+        theta_b = torch.linspace(-half, half, vision_b.shape[1], device=device, dtype=torch.float32)
         pairs = torch.as_tensor(pairs, device=device, dtype=torch.long).reshape(-1, 2)
         if ((pairs[:, 0] < 0) != (pairs[:, 1] < 0)).any():
             raise ValueError('Padded matches must use [-1,-1]')
@@ -653,27 +670,35 @@ class MatchedPairPoseModel(nn.Module):
         self.pose_head = nn.Sequential(
             nn.Linear(embed_dim, embed_dim), nn.GELU(), nn.Linear(embed_dim, 4),
         )
+        self.fov_head = nn.Sequential(
+            nn.Linear(embed_dim, embed_dim // 2), nn.GELU(), nn.Linear(embed_dim // 2, 1),
+        )
         nn.init.normal_(self.pose_head[-1].weight, std=0.001)
         with torch.no_grad():
             self.pose_head[-1].bias.copy_(torch.tensor([1., 0., 0., 1.]))
 
-    def forward(self, pairs, valid):
+    def forward(self, pairs, valid, return_fov=False):
         # valid: [batch, max_pairs], True only for real cylinder pairs.
         x = self.token_mlp(pairs.float() / self.input_scale)
         x = self.norm(self.blocks(x, src_key_padding_mask=~valid))
         weights = valid.unsqueeze(-1).to(x.dtype)
         pooled = (x * weights).sum(1) / weights.sum(1).clamp_min(1)
         raw = self.pose_head(pooled).float()
-        return torch.cat([
+        pose = torch.cat([
             F.normalize(raw[:, :2], dim=-1, eps=1e-6),
             F.normalize(raw[:, 2:], dim=-1, eps=1e-6),
         ], dim=-1)
+        if not return_fov:
+            return pose
+        # Restrict predictions to a physically meaningful horizontal FOV.
+        fov_degrees = 1.0 + 178.0 * torch.sigmoid(self.fov_head(pooled).squeeze(-1))
+        return pose, fov_degrees
 
 
 class PairImageCylinderModel(nn.Module):
     """Matched-pair pose with optional GT-free matching.
 
-    Output ordering and state_dict keys match the previous version.
+    The three primary outputs remain vision A, vision B, and relative pose.
     <2 matched pairs => zero pose, pose_valid=False.
     Explicit matching_mode='gt' permits GT-assisted diagnostics in eval.
     """
@@ -700,6 +725,13 @@ class PairImageCylinderModel(nn.Module):
             grid_h=self.backbone.patch_embed.grid_h,
             grid_w=self.backbone.patch_embed.grid_w, output_cols=16,
         )
+        self.image_fov_head = nn.Sequential(
+            nn.Linear(2 * embed_dim, embed_dim), nn.GELU(), nn.Linear(embed_dim, 1),
+        )
+        with torch.no_grad():
+            self.image_fov_head[-1].weight.zero_()
+            prior = min(max((float(fov_degrees) - 1.0) / 178.0, 1e-4), 1.0 - 1e-4)
+            self.image_fov_head[-1].bias.fill_(math.log(prior / (1.0 - prior)))
         with torch.random.fork_rng(devices=[]):
             self.pose_head = MatchedPairPoseModel(
                 embed_dim=pose_embed_dim, num_heads=pose_num_heads, depth=pose_depth,
@@ -709,7 +741,9 @@ class PairImageCylinderModel(nn.Module):
 
     def forward(self, img_a, img_b, return_attention=False, return_corr=False,
                 return_features=False, compute_pose=True, target_vision_a=None,
-                target_vision_b=None, matches=None, return_pose_inputs=False,
+                target_vision_b=None, matches=None, target_fov_degrees=None,
+                return_pose_inputs=False,
+                return_fov_pred=False,
                 occ_thresh=0.5, matching_mode="auto",
                 pred_occ_thresh=0.2, match_nms_radius=2,
                 match_max_candidates=32, match_min_similarity=0.2,
@@ -729,8 +763,21 @@ class PairImageCylinderModel(nn.Module):
             raise ValueError('Explicit matches conflict with requested matching_mode')
         backbone = self.backbone(img_a, img_b, return_attention=return_attention)
         _, _, patches_a, patches_b = backbone[:4]
-        va, fa = self.vision_head(patches_a, return_features=True)
-        vb, fb = self.vision_head(patches_b, return_features=True)
+        pooled_a, pooled_b = patches_a.mean(dim=1), patches_b.mean(dim=1)
+        estimated_fov = 1.0 + 178.0 * torch.sigmoid(
+            self.image_fov_head(torch.cat((pooled_a, pooled_b), dim=-1)).squeeze(-1)
+        )
+        geometry_fov = estimated_fov
+        if self.training and target_fov_degrees is not None:
+            geometry_fov = torch.as_tensor(
+                target_fov_degrees, device=img_a.device, dtype=torch.float32
+            ).reshape(-1)
+        va, fa = self.vision_head(
+            patches_a, return_features=True, fov_degrees=geometry_fov
+        )
+        vb, fb = self.vision_head(
+            patches_b, return_features=True, fov_degrees=geometry_fov
+        )
         pose, auxiliary = None, None
         corr = self.corr_decoder(patches_a, patches_b) if (
             return_corr or (compute_pose and source == "predicted")
@@ -744,7 +791,7 @@ class PairImageCylinderModel(nn.Module):
                 matches = gt_bin_matches(target_vision_a, target_vision_b, occ_thresh)
             elif source == "predicted":
                 matches = predicted_bin_matches(
-                    va, vb, *corr, fov_degrees=self.fov_degrees,
+                    va, vb, *corr, fov_degrees=geometry_fov,
                     occ_thresh=pred_occ_thresh, nms_radius=match_nms_radius,
                     max_candidates=match_max_candidates,
                     min_similarity=match_min_similarity,
@@ -752,16 +799,18 @@ class PairImageCylinderModel(nn.Module):
                 )
             elif matches is None:
                 raise ValueError('Explicit matching requires matches')
-            tokens, valid, indices = pack_matched_pairs(va, vb, matches, self.fov_degrees)
+            tokens, valid, indices = pack_matched_pairs(va, vb, matches, geometry_fov)
             eligible = valid.sum(dim=1) >= 2
             # No all-masked attention: mask a dummy token in otherwise empty rows.
             safe = valid.clone()
             safe[~safe.any(dim=1), 0] = True
-            pose = self.pose_head(tokens, safe)
+            pose, _ = self.pose_head(tokens, safe, return_fov=True)
             pose = torch.where(eligible.unsqueeze(-1), pose, torch.zeros_like(pose))
             auxiliary = dict(pair_tokens=tokens, pair_mask=valid,
                              match_indices=indices, pose_valid=eligible,
-                             match_source=source, num_matches=valid.sum(dim=1))
+                             match_source=source, num_matches=valid.sum(dim=1),
+                             estimated_fov_degrees=estimated_fov,
+                             geometry_fov_degrees=geometry_fov)
         outputs = (va, vb, pose)
         if return_corr:
             outputs += corr
@@ -771,6 +820,8 @@ class PairImageCylinderModel(nn.Module):
             outputs += backbone[4:]
         if return_pose_inputs:
             outputs += (auxiliary,)
+        if return_fov_pred:
+            outputs += (estimated_fov,)
         return outputs
 
     @torch.no_grad()
@@ -797,12 +848,17 @@ class PairImageCylinderModel(nn.Module):
     def load_vision_checkpoint(self, path):
         saved = torch.load(path, map_location='cpu', weights_only=False)
         state = saved.get('model_state_dict', saved)
-        state = {k: v for k, v in state.items()
-                 if k.startswith(('backbone.', 'vision_head.', 'corr_decoder.'))}
-        expected = {k for k in self.state_dict()
-                    if k.startswith(('backbone.', 'vision_head.', 'corr_decoder.'))}
-        if set(state) != expected:
-            raise ValueError('Vision checkpoint does not contain exactly the expected vision modules')
+        prefixes = ('backbone.', 'vision_head.', 'corr_decoder.', 'image_fov_head.')
+        state = {k: v for k, v in state.items() if k.startswith(prefixes)}
+        expected = {k for k in self.state_dict() if k.startswith(prefixes)}
+        missing = expected - set(state)
+        unexpected = set(state) - expected
+        allowed_missing = {k for k in expected if k.startswith('image_fov_head.')}
+        if unexpected or missing - allowed_missing:
+            raise ValueError(
+                f'Vision checkpoint modules do not match: missing={sorted(missing)}, '
+                f'unexpected={sorted(unexpected)}'
+            )
         self.load_state_dict(state, strict=False)  # Shape differences still raise.
 
     def load_pose_checkpoint(self, path):
@@ -810,4 +866,43 @@ class PairImageCylinderModel(nn.Module):
         cfg = saved.get('model_config', {})
         if cfg and abs(cfg['fov_degrees'] - self.fov_degrees) > 1e-6:
             raise ValueError('Pose checkpoint field of view differs from the model')
-        self.pose_head.load_state_dict(saved.get('model_state_dict', saved), strict=True)
+        state = saved.get('model_state_dict', saved)
+        self.load_pose_state_dict_compatible(state)
+
+    def load_pose_state_dict_compatible(self, state):
+        result = self.pose_head.load_state_dict(state, strict=False)
+        allowed_missing = {"fov_head.0.weight", "fov_head.0.bias",
+                           "fov_head.2.weight", "fov_head.2.bias"}
+        if result.unexpected_keys or set(result.missing_keys) - allowed_missing:
+            raise ValueError(
+                f"Pose checkpoint keys do not match model: missing={result.missing_keys}, "
+                f"unexpected={result.unexpected_keys}"
+            )
+
+    def load_full_state_dict_compatible(self, state):
+        result = self.load_state_dict(state, strict=False)
+        allowed_missing = {"pose_head.fov_head.0.weight", "pose_head.fov_head.0.bias",
+                           "pose_head.fov_head.2.weight", "pose_head.fov_head.2.bias",
+                           "image_fov_head.0.weight", "image_fov_head.0.bias",
+                           "image_fov_head.2.weight", "image_fov_head.2.bias"}
+        if result.unexpected_keys or set(result.missing_keys) - allowed_missing:
+            raise ValueError(
+                f"Model checkpoint keys do not match model: missing={result.missing_keys}, "
+                f"unexpected={result.unexpected_keys}"
+            )
+
+    @torch.no_grad()
+    def predict_pose_and_fov_from_images(self, img_a, img_b, **matching_kwargs):
+        """Return predicted relative pose, horizontal FOV in degrees, and validity."""
+        if self.training:
+            raise RuntimeError('Call model.eval() before predict_pose_and_fov_from_images')
+        forbidden = {"matching_mode", "matches", "target_vision_a", "target_vision_b",
+                     "compute_pose", "return_pose_inputs", "return_corr",
+                     "return_attention", "return_features"}
+        if forbidden.intersection(matching_kwargs):
+            raise ValueError('Pass only predicted-matching threshold/settings here')
+        _, _, pose, info = self(
+            img_a, img_b, matching_mode="predicted", return_pose_inputs=True,
+            **matching_kwargs,
+        )
+        return pose, info["estimated_fov_degrees"], info["pose_valid"]

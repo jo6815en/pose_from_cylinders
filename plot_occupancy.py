@@ -93,7 +93,7 @@ def main():
     model = PairImageCylinderModel(
         **{key: cfg[key] for key in keys}, in_chans=3,
     )
-    model.load_state_dict(saved["model_state_dict"], strict=True)
+    model.load_full_state_dict_compatible(saved["model_state_dict"])
     model.to(device).eval()
     del saved
 
@@ -131,7 +131,7 @@ def main():
                 [pred[0, :, 0].float().cpu().numpy() for pred in (pred_a, pred_b)],
                 args.threshold,
                 f"Sample {index} | {sample.scene_dir.name} | "
-                f"{sample.pair['image1']} / {sample.pair['image2']}",
+                "random image pair from scene",
                 output,
             )
             print(output)

@@ -64,7 +64,14 @@ def relative_cylinder_errors(pred_vision, target_vision, occ_thresh=0.5, fov_deg
     radius_den = ((gt_radius ** 2) * mask).sum(dim=1).sqrt().clamp_min(1e-6)
     radius_err = radius_num / radius_den
 
-    theta = torch.linspace(-0.5 * torch.pi * fov_degrees / 180.0, 0.5 * torch.pi * fov_degrees / 180.0, N, device=target_vision.device, dtype=target_vision.dtype)
+    fov = torch.as_tensor(fov_degrees, device=target_vision.device, dtype=target_vision.dtype).reshape(-1)
+    if fov.numel() == 1:
+        fov = fov.expand(B)
+    if fov.numel() != B:
+        raise ValueError("fov_degrees must contain one value per batch item")
+    theta = fov[:, None] * (torch.pi / 180.0) * torch.linspace(
+        -0.5, 0.5, N, device=target_vision.device, dtype=target_vision.dtype
+    )[None, :]
     direction = torch.stack([torch.cos(theta), torch.sin(theta)], dim=-1)
 
     pred_pos = pred_vision[..., 2].unsqueeze(-1) * direction
@@ -409,6 +416,7 @@ def evaluate_pose(
 
     translation_errors = []
     yaw_errors = []
+    fov_errors = []
 
     seen_pairs = 0
     total = 0
@@ -465,9 +473,10 @@ def evaluate_pose(
 
         img_a, vision_a, img_b, vision_b, pose_gt = [
             x.to(device, non_blocking=True)
-            for x in batch
+            for x in batch[:5]
         ]
         pose_gt = pose_gt.float()
+        fov_gt = batch[5].to(device=device, dtype=torch.float32) if len(batch) > 5 else None
         pair_indices = torch.arange(len(pose_gt), device=device) + seen_pairs
         seen_pairs += len(pose_gt)
 
@@ -490,6 +499,8 @@ def evaluate_pose(
         vision_b = vision_b[eligible]
         pose_gt = pose_gt[eligible]
         eligible_pair_indices = pair_indices[eligible]
+        if fov_gt is not None:
+            fov_gt = fov_gt[eligible]
         eligible_vision_a, eligible_vision_b = vision_a, vision_b
 
         if matching_mode == "gt":
@@ -506,6 +517,7 @@ def evaluate_pose(
             )
             pose_valid = pose_info["pose_valid"]
             num_matches = pose_info["num_matches"]
+            fov_pred = pose_info["estimated_fov_degrees"]
 
         elif matching_mode == "predicted":
             # Ingen GT-cylinderdata skickas till modellen.
@@ -518,14 +530,16 @@ def evaluate_pose(
             )
             pose_valid = pose_info["pose_valid"]
             num_matches = pose_info["num_matches"]
+            fov_pred = pose_info["estimated_fov_degrees"]
 
         else:
             # GT-bin, men modellen får själv skatta kopplingarna.
-            pred_a, pred_b, _, corr_a, corr_b = model(
+            pred_a, pred_b, _, corr_a, corr_b, fov_pred = model(
                 img_a,
                 img_b,
                 compute_pose=False,
                 return_corr=True,
+                return_fov_pred=True,
             )
 
             # Matcharen får GT-occupancy som kandidaturval.
@@ -540,7 +554,7 @@ def evaluate_pose(
                 selection_b,
                 corr_a,
                 corr_b,
-                fov_degrees=base_model.fov_degrees,
+                fov_degrees=fov_pred,
                 occ_thresh=gt_occ_threshold,
                 # Behåll alla GT-kandidatbin utan NMS eller top-k.
                 nms_radius=0,
@@ -554,7 +568,7 @@ def evaluate_pose(
                 pred_a,
                 pred_b,
                 matches,
-                base_model.fov_degrees,
+                fov_pred,
             )
             pose_valid = pair_mask.sum(dim=1) >= 2
             num_matches = pair_mask.sum(dim=1)
@@ -562,7 +576,7 @@ def evaluate_pose(
             safe_mask = pair_mask.clone()
             safe_mask[~safe_mask.any(dim=1), 0] = True
 
-            pose_pred = base_model.pose_head(tokens, safe_mask)
+            pose_pred, fov_pred = base_model.pose_head(tokens, safe_mask, return_fov=True)
             pose_pred = torch.where(
                 pose_valid.unsqueeze(-1),
                 pose_pred,
@@ -573,6 +587,9 @@ def evaluate_pose(
             raise ValueError("Modellen returnerade ingen pose.")
 
         pose_pred = pose_pred.float()
+        if fov_gt is not None:
+            fov_valid = pose_valid & torch.isfinite(fov_pred)
+            fov_errors.extend((fov_pred[fov_valid] - fov_gt[fov_valid]).abs().cpu().tolist())
 
         valid = (
             pose_valid
@@ -649,6 +666,7 @@ def evaluate_pose(
 
     t = np.asarray(translation_errors, dtype=float)
     yaw = np.asarray(yaw_errors, dtype=float)
+    fov = np.asarray(fov_errors, dtype=float)
 
     def stat(values, function):
         return float(function(values)) if len(values) else float("nan")
@@ -656,6 +674,7 @@ def evaluate_pose(
     metrics = {
         "translation_errors": t,
         "yaw_errors": yaw,
+        "fov_absolute_errors_degrees": fov,
         "seen_pairs": seen_pairs,
         "failures": failures,
         "total": total,
@@ -679,6 +698,8 @@ def evaluate_pose(
         metrics[name + "_p90"] = stat(
             values, lambda x: np.percentile(x, 90)
         )
+    metrics["fov_mae_degrees"] = stat(fov, np.mean)
+    metrics["fov_median_absolute_error_degrees"] = stat(fov, np.median)
 
     print("CAMERA POSE PERFORMANCE")
     print("=" * 60)

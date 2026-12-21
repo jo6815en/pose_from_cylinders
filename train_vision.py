@@ -30,6 +30,7 @@ from losses import (
     patch_correspondence_loss,
     relative_depth_structure_loss,
     matched_depth_delta_loss,
+    fov_regression_loss,
 )
 from utils import move_batch_to_device
 
@@ -72,6 +73,7 @@ def train_one_epoch(
             img_b,
             vision_b,
             _pose_ab,
+            fov_target,
         ) = move_batch_to_device(batch, device)
 
         optimizer.zero_grad(set_to_none=True)
@@ -83,9 +85,12 @@ def train_one_epoch(
         ):
             outputs = model(
                 img_a, img_b, return_corr=not occupancy_only, compute_pose=False,
+                target_fov_degrees=fov_target, return_fov_pred=True,
             )
             pred_vision_a, pred_vision_b, _ = outputs[:3]
-            corr_a, corr_b = outputs[3:] if not occupancy_only else (None, None)
+            corr_a, corr_b = outputs[3:5] if not occupancy_only else (None, None)
+            pred_fov = outputs[-1]
+            fov_loss = fov_regression_loss(pred_fov, fov_target)
 
             if occupancy_only:
                 with torch.autocast(device_type=device.type, enabled=False):
@@ -107,7 +112,7 @@ def train_one_epoch(
 
                 vision_loss_total = 0.5 * ( vis_a + vis_b)
 
-                corr_loss = patch_correspondence_loss(corr_a, vision_a, corr_b, vision_b, temperature=temperature)
+                corr_loss = patch_correspondence_loss(corr_a, vision_a, corr_b, vision_b, temperature=temperature, fov_degrees=fov_target)
 
                 depth_structure_loss = 0.5 * (relative_depth_structure_loss(pred_vision_a, vision_a,  occ_thresh)
                     + relative_depth_structure_loss(pred_vision_b, vision_b, occ_thresh))
@@ -120,6 +125,7 @@ def train_one_epoch(
                 + lambda_corr * corr_loss
                 + lambda_depth_struct * depth_structure_loss
                 + lambda_depth_delta * depth_delta_loss
+                + fov_loss
             )
 
         scaler.scale(loss).backward()
@@ -182,13 +188,17 @@ def validate(
             img_b,
             vision_b,
             _pose_ab,
+            fov_target,
         ) = move_batch_to_device(batch, device)
 
         outputs = model(
             img_a, img_b, return_corr=not occupancy_only, compute_pose=False,
+            target_fov_degrees=fov_target, return_fov_pred=True,
         )
         pred_vision_a, pred_vision_b, _ = outputs[:3]
-        corr_a, corr_b = outputs[3:] if not occupancy_only else (None, None)
+        corr_a, corr_b = outputs[3:5] if not occupancy_only else (None, None)
+        pred_fov = outputs[-1]
+        fov_loss = fov_regression_loss(pred_fov, fov_target)
 
         if occupancy_only:
             with torch.autocast(device_type=device.type, enabled=False):
@@ -206,7 +216,7 @@ def validate(
                 lambda_radius=lambda_radius, lambda_depth=lambda_depth, lambda_width=lambda_width)
             vision_loss_total = 0.5 * (vis_a + vis_b)
 
-            corr_loss = patch_correspondence_loss(corr_a, vision_a, corr_b, vision_b, temperature=temperature)
+            corr_loss = patch_correspondence_loss(corr_a, vision_a, corr_b, vision_b, temperature=temperature, fov_degrees=fov_target)
 
             depth_structure_loss = 0.5 * (
                 relative_depth_structure_loss(pred_vision_a, vision_a, occ_thresh)
@@ -220,6 +230,7 @@ def validate(
             + lambda_corr * corr_loss
             + lambda_depth_struct * depth_structure_loss
             + lambda_depth_delta * depth_delta_loss
+            + fov_loss
         )
 
         if not occupancy_only:
@@ -341,6 +352,7 @@ def main():
         debug=False,
         return_two_pairs=False,
         transform=build_train_transform(args.img_size),
+        return_fov=True,
     )
 
     val_dataset = SceneTwoPairsDataset(
@@ -349,6 +361,8 @@ def main():
         debug=False,
         return_two_pairs=False,
         transform=build_eval_transform(args.img_size),
+        return_fov=True,
+        random_pair=False,
     )
 
     train_loader = DataLoader(
