@@ -36,8 +36,8 @@ echo "Starting training..."
 srun python train_all_from_start.py \
     --epochs 200 \
     --batch-size 16 \
-    --lr 5e-5\
-    --num-workers 8\
+    --lr 5e-5 \
+    --num-workers 8 \
     --lambda-pose 2.0 \
     --seed 0 \
     --output-dir runs/slurm_${SLURM_JOB_NAME}
