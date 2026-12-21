@@ -383,6 +383,12 @@ def main():
     print("Validation samples:", len(val_dataset))
     print("Train batches:", len(train_loader))
     print("Validation batches:", len(val_loader))
+    for split_name, dataset in (("train", train_dataset), ("validation", val_dataset)):
+        fovs = np.asarray([sample.fov_degrees for sample in dataset.samples], dtype=float)
+        print(
+            f"{split_name} scene FOV: min={fovs.min():.3f}deg, "
+            f"max={fovs.max():.3f}deg, unique={np.unique(fovs).size}"
+        )
 
     model = PairImageCylinderModel(
         img_size=args.img_size,

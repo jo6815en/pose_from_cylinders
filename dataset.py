@@ -69,10 +69,7 @@ class SceneTwoPairsDataset(Dataset):
                 data = json.load(f)
 
             cylinders = data.get("cylinders", [])
-            fov = data.get("fov_degrees", data.get("fov", data.get("FOV", 90.0)))
-            if isinstance(fov, dict):
-                fov = fov.get("degrees", fov.get("horizontal", 90.0))
-            fov = float(fov)
+            fov = float(data["settings"]["scene_fov_degrees"])
 
             # New format: one record per image. Accept common names for the
             # image path and scene-level parallel arrays as well.
@@ -106,6 +103,9 @@ class SceneTwoPairsDataset(Dataset):
                                 "camera": pair.get(c, data.get(c)),
                             }
                 images = list(by_name.values())
+
+            if not 0.0 < fov < 180.0:
+                raise ValueError(f"Invalid horizontal FOV {fov} in scene {scene_dir}")
 
             images = [im for im in images if self._record_has_fields(im)]
             if len(images) >= 2:
