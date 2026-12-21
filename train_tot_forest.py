@@ -417,6 +417,7 @@ def validate(
     model.eval()
     totals = {
         "total": torch.zeros((), device=device),
+        "fov": torch.zeros((), device=device),
         "vision": torch.zeros((), device=device),
         "vision_occupancy": torch.zeros((), device=device),
         "vision_radius": torch.zeros((), device=device),
@@ -520,6 +521,7 @@ def validate(
 
         totals["objective"] += objective.detach()
         totals["total"] += total_loss.detach()
+        totals["fov"] += fov_total.detach()
         totals["vision"] += vision_loss_total.detach()
         totals["vision_occupancy"] += (0.5 * (occ_a + occ_b)).detach()
         totals["vision_radius"] += (0.5 * (rad_a + rad_b)).detach()
@@ -661,6 +663,7 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
         forest_iterator = iter(forest_train_loader)
     train_totals = {
         "total": torch.zeros((), device=device),
+        "fov": torch.zeros((), device=device),
         "vision": torch.zeros((), device=device),
         "vision_occupancy": torch.zeros((), device=device),
         "vision_radius": torch.zeros((), device=device),
@@ -828,6 +831,7 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
         train_totals["objective"] += objective.detach()
         if not pose_objective_only:
             train_totals["total"] += loss.detach()
+            train_totals["fov"] += fov_total.detach()
             train_totals["vision"] += vision_loss_total.detach()
             train_totals["vision_occupancy"] += (0.5 * (occ_a + occ_b)).detach()
             train_totals["vision_radius"] += (0.5 * (rad_a + rad_b)).detach()
@@ -886,6 +890,7 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
     
     train_loss_log = (
         f" | tot={train_metrics['total']:.4f} | vis={train_metrics['vision']:.4f} "
+        f"| fov={train_metrics['fov']:.6f} "
         f"| occ={train_metrics['vision_occupancy']:.4f} | rad={train_metrics['vision_radius']:.4f} "
         f"| depth={train_metrics['vision_depth']:.4f} | width={train_metrics['vision_width']:.4f} "
         f"| corr={train_metrics['correspondence']:.4f} | struct={train_metrics['depth_structure']:.4f} "
@@ -956,6 +961,7 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
         )
         log += (
             f" | val_tot={val_metrics['total']:.4f} | val_vis={val_metrics['vision']:.4f} "
+            f"| val_fov={val_metrics['fov']:.6f} "
             f"| val_occ={val_metrics['vision_occupancy']:.4f} | val_rad={val_metrics['vision_radius']:.4f} "
             f"| val_depth={val_metrics['vision_depth']:.4f} | val_width={val_metrics['vision_width']:.4f} "
             f"{gt_log} "

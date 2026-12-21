@@ -56,6 +56,7 @@ def train_one_epoch(
 
     totals = {
         "total": 0.0,
+        "fov": 0.0,
         "vision": 0.0,
         "vision_occupancy": 0.0,
         "vision_radius": 0.0,
@@ -113,10 +114,8 @@ def train_one_epoch(
                 vision_loss_total = 0.5 * ( vis_a + vis_b)
 
                 corr_loss = patch_correspondence_loss(corr_a, vision_a, corr_b, vision_b, temperature=temperature, fov_degrees=fov_target)
-
                 depth_structure_loss = 0.5 * (relative_depth_structure_loss(pred_vision_a, vision_a,  occ_thresh)
                     + relative_depth_structure_loss(pred_vision_b, vision_b, occ_thresh))
-
                 depth_delta_loss = matched_depth_delta_loss(pred_vision_a, vision_a, pred_vision_b, vision_b, occ_thresh)
 
 
@@ -133,6 +132,7 @@ def train_one_epoch(
         scaler.update()
 
         totals["total"] += loss.item()
+        totals["fov"] += fov_loss.item()
         totals["vision"] += vision_loss_total.item()
         totals["vision_occupancy"] += (0.5 * (occ_a + occ_b)).item()
         totals["vision_radius"] += (0.5 * (rad_a + rad_b)).item()
@@ -167,6 +167,7 @@ def validate(
 
     totals = {
         "total": 0.0,
+        "fov": 0.0,
         "vision": 0.0,
         "vision_occupancy": 0.0,
         "vision_radius": 0.0,
@@ -242,6 +243,7 @@ def validate(
             )
 
         totals["total"] += total_loss.item()
+        totals["fov"] += fov_loss.item()
         totals["vision"] += vision_loss_total.item()
         totals["vision_occupancy"] += (0.5 * (occ_a + occ_b)).item()
         totals["vision_radius"] += (0.5 * (rad_a + rad_b)).item()
@@ -444,6 +446,7 @@ def main():
     history = {
         "epoch": [],
         "loss": [],
+        "fov_loss": [],
         "vision_loss": [],
         "correspondence_loss": [],
         "depth_structure_loss": [],
@@ -456,6 +459,7 @@ def main():
         "val_vision_depth_weighted": [], "val_vision_width_weighted": [],
         "val_epoch": [],
         "val_total": [],
+        "val_fov_loss": [],
         "val_vision": [],
         "val_correspondence": [],
         "val_depth_structure": [],
@@ -496,6 +500,7 @@ def main():
 
         history["epoch"].append(epoch)
         history["loss"].append(train_metrics["total"])
+        history["fov_loss"].append(train_metrics["fov"])
         history["vision_loss"].append(train_metrics["vision"])
         for component, weight in vision_weights.items():
             if component in history:
@@ -511,6 +516,7 @@ def main():
         log = (
             f"Epoch {epoch}: "
             f"tot={train_metrics['total']:.4f} | "
+            f"fov={train_metrics['fov']:.6f} | "
             f"vis={train_metrics['vision']:.4f} | "
             f"occ={train_metrics['vision_occupancy']:.4f} | "
             f"rad={train_metrics['vision_radius']:.4f} | "
@@ -544,6 +550,7 @@ def main():
 
             history["val_epoch"].append(epoch)
             history["val_total"].append(val_metrics["total"])
+            history["val_fov_loss"].append(val_metrics["fov"])
             history["val_vision"].append(val_metrics["vision"])
             for component, weight in vision_weights.items():
                 if "val_" + component in history:
@@ -559,6 +566,7 @@ def main():
 
             log += (
                 f" | val_tot={val_metrics['total']:.4f}"
+                f" | val_fov={val_metrics['fov']:.6f}"
                 f" | val_vis={val_metrics['vision']:.4f}"
                 f" | val_occ={val_metrics['vision_occupancy']:.4f}"
                 f" | val_rad={val_metrics['vision_radius']:.4f}"

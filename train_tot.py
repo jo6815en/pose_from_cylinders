@@ -63,6 +63,7 @@ def train_one_epoch(
 
     totals = {
         "total": 0.0,
+        "fov": 0.0,
         "vision": 0.0,
         "vision_occupancy": 0.0,
         "vision_radius": 0.0,
@@ -152,6 +153,7 @@ def train_one_epoch(
         totals["objective"] += objective.item()
 
         totals["total"] += loss.item()
+        totals["fov"] += fov_total.item()
         totals["vision"] += vision_loss_total.item()
         totals["vision_occupancy"] += (0.5 * (occ_a + occ_b)).item()
         totals["vision_radius"] += (0.5 * (rad_a + rad_b)).item()
@@ -188,6 +190,7 @@ def validate(
 
     totals = {
         "total": 0.0,
+        "fov": 0.0,
         "vision": 0.0,
         "vision_occupancy": 0.0,
         "vision_radius": 0.0,
@@ -275,6 +278,7 @@ def validate(
         objective = (lambda_pose * pose_total + LAMBDA_FOV * fov_total) if pose_only else total_loss
         totals["objective"] += objective.item()
         totals["total"] += total_loss.item()
+        totals["fov"] += fov_total.item()
         totals["vision"] += vision_loss_total.item()
         totals["vision_occupancy"] += (0.5 * (occ_a + occ_b)).item()
         totals["vision_radius"] += (0.5 * (rad_a + rad_b)).item()
@@ -761,6 +765,7 @@ def main():
         log = (
             f"Epoch {epoch} [{stage}]: obj={train_metrics['objective']:.4f} "
             f"| tot={train_metrics['total']:.4f} | vis={train_metrics['vision']:.4f} "
+            f"| fov={train_metrics['fov']:.6f} "
             f"| occ={train_metrics['vision_occupancy']:.4f} | rad={train_metrics['vision_radius']:.4f} "
             f"| depth={train_metrics['vision_depth']:.4f} | width={train_metrics['vision_width']:.4f} "
             f"| corr={train_metrics['correspondence']:.4f} | struct={train_metrics['depth_structure']:.4f} "
@@ -808,6 +813,7 @@ def main():
                 history["val_" + component + "_weighted"].append(weight * val_metrics[component])
             log += (
                 f" | val_tot={val_metrics['total']:.4f} | val_vis={val_metrics['vision']:.4f} "
+                f"| val_fov={val_metrics['fov']:.6f} "
                 f"| val_occ={val_metrics['vision_occupancy']:.4f} | val_rad={val_metrics['vision_radius']:.4f} "
                 f"| val_depth={val_metrics['vision_depth']:.4f} | val_width={val_metrics['vision_width']:.4f} "
                 f"| val_pose_GTmatch={val_gt_metrics['pose']:.4f} "

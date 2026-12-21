@@ -307,6 +307,7 @@ def main():
     best = float("inf")
     best_epoch = None
     history = {"epoch": [], "loss": [], "consistency_loss": [],
+               "fov_loss": [], "val_fov_loss": [],
                "consistency_occupancy": [], "consistency_geometry": [],
                "consistency_weight": [], "occupancy_prior_loss": [],
                "occupancy_prior_weight": [], "occupancy_entropy": [],
@@ -340,6 +341,7 @@ def main():
                              occupancy_prior_weight, entropy_weight,
                              topk_feedback_weight)
         history["epoch"].append(epoch); history["loss"].append(tr["total"])
+        history["fov_loss"].append(tr["fov"])
         history["consistency_loss"].append(tr["consistency"])
         history["consistency_weight"].append(consistency_weight)
         history["occupancy_prior_loss"].append(tr["occupancy_prior"])
@@ -355,6 +357,7 @@ def main():
                     "forest_occ_active_fraction", "forest_geometry_active_fraction"):
             history[key].append(tr[key])
         log = (f"Epoch {epoch}: total={tr['total']:.4f} supervised={tr['vision']:.4f} "
+               f"fov={tr['fov']:.6f} "
                f"cons={tr['consistency']:.4f} "
                f"(w={consistency_weight:.3f}) "
                f"(occ={tr['consistency_occupancy']:.4f}, geom={tr['consistency_geometry']:.4f}) "
@@ -371,7 +374,8 @@ def main():
         if epoch == 1 or epoch % args.val_interval == 0:
             val = validate(model, val_loader, device, args)
             history["val_epoch"].append(epoch); history["val_total"].append(val["total"])
-            log += f" | val_total={val['total']:.4f}"
+            history["val_fov_loss"].append(val["fov"])
+            log += f" | val_total={val['total']:.4f} | val_fov={val['fov']:.6f}"
             if val["total"] < best:
                 best = val["total"]
                 best_epoch = epoch

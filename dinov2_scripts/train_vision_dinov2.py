@@ -125,7 +125,6 @@ def train_one_epoch(
                 + lambda_corr * corr_loss
                 + lambda_depth_struct * depth_structure_loss
                 + lambda_depth_delta * depth_delta_loss
-            + fov_loss
                 + fov_loss
             )
 
@@ -134,6 +133,7 @@ def train_one_epoch(
         scaler.update()
 
         totals["total"] += loss.item()
+        totals["fov"] += fov_loss.item()
         totals["vision"] += vision_loss_total.item()
         totals["vision_occupancy"] += (0.5 * (occ_a + occ_b)).item()
         totals["vision_radius"] += (0.5 * (rad_a + rad_b)).item()
@@ -241,6 +241,7 @@ def validate(
             )
 
         totals["total"] += total_loss.item()
+        totals["fov"] += fov_loss.item()
         totals["vision"] += vision_loss_total.item()
         totals["vision_occupancy"] += (0.5 * (occ_a + occ_b)).item()
         totals["vision_radius"] += (0.5 * (rad_a + rad_b)).item()
@@ -446,6 +447,7 @@ def main():
     history = {
         "epoch": [],
         "loss": [],
+        "fov_loss": [],
         "vision_loss": [],
         "correspondence_loss": [],
         "depth_structure_loss": [],
@@ -458,6 +460,7 @@ def main():
         "val_vision_depth_weighted": [], "val_vision_width_weighted": [],
         "val_epoch": [],
         "val_total": [],
+        "val_fov_loss": [],
         "val_vision": [],
         "val_correspondence": [],
         "val_depth_structure": [],
@@ -498,6 +501,7 @@ def main():
 
         history["epoch"].append(epoch)
         history["loss"].append(train_metrics["total"])
+        history["fov_loss"].append(train_metrics["fov"])
         history["vision_loss"].append(train_metrics["vision"])
         for component, weight in vision_weights.items():
             if component in history:
@@ -513,6 +517,7 @@ def main():
         log = (
             f"Epoch {epoch}: "
             f"tot={train_metrics['total']:.4f} | "
+            f"fov={train_metrics['fov']:.6f} | "
             f"vis={train_metrics['vision']:.4f} | "
             f"occ={train_metrics['vision_occupancy']:.4f} | "
             f"rad={train_metrics['vision_radius']:.4f} | "
@@ -546,6 +551,7 @@ def main():
 
             history["val_epoch"].append(epoch)
             history["val_total"].append(val_metrics["total"])
+            history["val_fov_loss"].append(val_metrics["fov"])
             history["val_vision"].append(val_metrics["vision"])
             for component, weight in vision_weights.items():
                 if "val_" + component in history:
