@@ -35,8 +35,11 @@ which python
 python --version
 
 echo "Starting geometry training..."
+LAMBDA_FOV="${LAMBDA_FOV:-1.0}"
+echo "FOV loss weight: $LAMBDA_FOV"
 srun python -u train_vision.py \
     --stage geometry \
+    --lambda-fov "$LAMBDA_FOV" \
     --init-checkpoint runs/slurm_vision_occupancy_224_2_5654301/checkpoints/best_vision.pt \
     --lambda-occ 10.0 \
     --lambda-radius 10.0 \

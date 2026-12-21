@@ -49,6 +49,7 @@ def train_one_epoch(
     lambda_depth_delta,
     lambda_width,
     scaler,
+    lambda_fov=1.0,
     occupancy_only=False,
 ):
     model.train()
@@ -56,6 +57,7 @@ def train_one_epoch(
     totals = {
         "total": 0.0,
         "fov": 0.0,
+        "fov_mae_degrees": 0.0,
         "vision": 0.0,
         "vision_occupancy": 0.0,
         "vision_radius": 0.0,
@@ -91,6 +93,7 @@ def train_one_epoch(
             corr_a, corr_b = outputs[3:5] if not occupancy_only else (None, None)
             pred_fov = outputs[-1]
             fov_loss = fov_regression_loss(pred_fov, fov_target)
+            fov_mae = (pred_fov.float() - fov_target.float()).abs().mean()
 
             if occupancy_only:
                 with torch.autocast(device_type=device.type, enabled=False):
@@ -123,7 +126,7 @@ def train_one_epoch(
                 + lambda_corr * corr_loss
                 + lambda_depth_struct * depth_structure_loss
                 + lambda_depth_delta * depth_delta_loss
-                + fov_loss
+                + lambda_fov * fov_loss
             )
 
         scaler.scale(loss).backward()
@@ -132,6 +135,7 @@ def train_one_epoch(
 
         totals["total"] += loss.item()
         totals["fov"] += fov_loss.item()
+        totals["fov_mae_degrees"] += fov_mae.item()
         totals["vision"] += vision_loss_total.item()
         totals["vision_occupancy"] += (0.5 * (occ_a + occ_b)).item()
         totals["vision_radius"] += (0.5 * (rad_a + rad_b)).item()
@@ -160,6 +164,7 @@ def validate(
     lambda_depth_struct,
     lambda_depth_delta,
     lambda_width,
+    lambda_fov=1.0,
     occupancy_only=False,
 ):
     model.eval()
@@ -167,6 +172,7 @@ def validate(
     totals = {
         "total": 0.0,
         "fov": 0.0,
+        "fov_mae_degrees": 0.0,
         "vision": 0.0,
         "vision_occupancy": 0.0,
         "vision_radius": 0.0,
@@ -197,6 +203,7 @@ def validate(
         corr_a, corr_b = outputs[3:5] if not occupancy_only else (None, None)
         pred_fov = outputs[-1]
         fov_loss = fov_regression_loss(pred_fov, fov_target)
+        fov_mae = (pred_fov.float() - fov_target.float()).abs().mean()
 
         if occupancy_only:
             with torch.autocast(device_type=device.type, enabled=False):
@@ -228,11 +235,12 @@ def validate(
             + lambda_corr * corr_loss
             + lambda_depth_struct * depth_structure_loss
             + lambda_depth_delta * depth_delta_loss
-            + fov_loss
+            + lambda_fov * fov_loss
         )
 
         totals["total"] += total_loss.item()
         totals["fov"] += fov_loss.item()
+        totals["fov_mae_degrees"] += fov_mae.item()
         totals["vision"] += vision_loss_total.item()
         totals["vision_occupancy"] += (0.5 * (occ_a + occ_b)).item()
         totals["vision_radius"] += (0.5 * (rad_a + rad_b)).item()
@@ -281,6 +289,8 @@ def main():
     parser.add_argument("--lambda-radius", type=float, default=10.0)
     parser.add_argument("--lambda-depth", type=float, default=1.0)
     parser.add_argument("--lambda-width", type=float, default=0.1)
+    parser.add_argument("--lambda-fov", type=float, default=1.0,
+                        help="Weight of normalized FOV regression loss")
     parser.add_argument("--lambda-corr", type=float, default=1.0)
     parser.add_argument("--temperature", type=float, default=0.1)
     parser.add_argument("--lambda-depth-delta", type=float, default=0.35)
@@ -305,6 +315,8 @@ def main():
     }[args.stage]
     if min(args.epochs, args.batch_size, args.val_interval, args.lr, args.lambda_occ) <= 0:
         parser.error("Epochs, batch size, validation interval, learning rate and occupancy weight must be positive")
+    if args.lambda_fov < 0:
+        parser.error("--lambda-fov must be nonnegative")
     if args.num_workers < 0:
         parser.error("--num-workers must be nonnegative")
 
@@ -429,6 +441,7 @@ def main():
         "epoch": [],
         "loss": [],
         "fov_loss": [],
+        "fov_mae_degrees": [],
         "vision_loss": [],
         "correspondence_loss": [],
         "depth_structure_loss": [],
@@ -442,14 +455,15 @@ def main():
         "val_epoch": [],
         "val_total": [],
         "val_fov_loss": [],
+        "val_fov_mae_degrees": [],
         "val_vision": [],
         "val_correspondence": [],
         "val_depth_structure": [],
         "val_depth_delta": [],
     }
     if args.occupancy_only:
-        keep = {"epoch", "loss", "fov_loss", "vision_loss", "vision_occupancy", "vision_occupancy_weighted",
-                "val_epoch", "val_total", "val_fov_loss", "val_vision", "val_vision_occupancy", "val_vision_occupancy_weighted"}
+        keep = {"epoch", "loss", "fov_loss", "fov_mae_degrees", "vision_loss", "vision_occupancy", "vision_occupancy_weighted",
+                "val_epoch", "val_total", "val_fov_loss", "val_fov_mae_degrees", "val_vision", "val_vision_occupancy", "val_vision_occupancy_weighted"}
         history = {key: values for key, values in history.items() if key in keep}
     best_val_loss = float("inf")
     best_val_vision = float("inf")
@@ -477,12 +491,14 @@ def main():
             args.lambda_depth_delta,
             args.lambda_width,
             scaler,
+            lambda_fov=args.lambda_fov,
             occupancy_only=args.occupancy_only,
         )
 
         history["epoch"].append(epoch)
         history["loss"].append(train_metrics["total"])
         history["fov_loss"].append(train_metrics["fov"])
+        history["fov_mae_degrees"].append(train_metrics["fov_mae_degrees"])
         history["vision_loss"].append(train_metrics["vision"])
         for component, weight in vision_weights.items():
             if component in history:
@@ -498,7 +514,8 @@ def main():
         log = (
             f"Epoch {epoch}: "
             f"tot={train_metrics['total']:.4f} | "
-            f"fov={train_metrics['fov']:.6f} | "
+            f"fov_loss={train_metrics['fov']:.6f} (lambda={args.lambda_fov:g}) | "
+            f"fov_mae={train_metrics['fov_mae_degrees']:.3f}deg | "
             f"vis={train_metrics['vision']:.4f} | "
             f"occ={train_metrics['vision_occupancy']:.4f} | "
             f"rad={train_metrics['vision_radius']:.4f} | "
@@ -511,7 +528,9 @@ def main():
 
         if args.occupancy_only:
             log = (f"Epoch {epoch} [occupancy]: tot={train_metrics['total']:.4f} | "
-                   f"occ={train_metrics['vision_occupancy']:.4f} | fov={train_metrics['fov']:.6f}")
+                   f"occ={train_metrics['vision_occupancy']:.4f} | "
+                   f"fov_loss={train_metrics['fov']:.6f} (lambda={args.lambda_fov:g}) | "
+                   f"fov_mae={train_metrics['fov_mae_degrees']:.3f}deg")
 
         if epoch == 1 or epoch % args.val_interval == 0:
             val_metrics = validate(
@@ -527,12 +546,14 @@ def main():
                 args.lambda_depth_struct,
                 args.lambda_depth_delta,
                 args.lambda_width,
+                lambda_fov=args.lambda_fov,
                 occupancy_only=args.occupancy_only,
             )
 
             history["val_epoch"].append(epoch)
             history["val_total"].append(val_metrics["total"])
             history["val_fov_loss"].append(val_metrics["fov"])
+            history["val_fov_mae_degrees"].append(val_metrics["fov_mae_degrees"])
             history["val_vision"].append(val_metrics["vision"])
             for component, weight in vision_weights.items():
                 if "val_" + component in history:
@@ -548,7 +569,8 @@ def main():
 
             log += (
                 f" | val_tot={val_metrics['total']:.4f}"
-                f" | val_fov={val_metrics['fov']:.6f}"
+                f" | val_fov_loss={val_metrics['fov']:.6f}"
+                f" | val_fov_mae={val_metrics['fov_mae_degrees']:.3f}deg"
                 f" | val_vis={val_metrics['vision']:.4f}"
                 f" | val_occ={val_metrics['vision_occupancy']:.4f}"
                 f" | val_rad={val_metrics['vision_radius']:.4f}"
@@ -561,9 +583,11 @@ def main():
             if args.occupancy_only:
                 log = (f"Epoch {epoch} [occupancy]: tot={train_metrics['total']:.4f} | "
                        f"occ={train_metrics['vision_occupancy']:.4f} | "
-                       f"fov={train_metrics['fov']:.6f} | "
+                       f"fov_loss={train_metrics['fov']:.6f} (lambda={args.lambda_fov:g}) | "
+                       f"fov_mae={train_metrics['fov_mae_degrees']:.3f}deg | "
                        f"val_tot={val_metrics['total']:.4f} | val_occ={val_metrics['vision_occupancy']:.4f} | "
-                       f"val_fov={val_metrics['fov']:.6f}")
+                       f"val_fov_loss={val_metrics['fov']:.6f} | "
+                       f"val_fov_mae={val_metrics['fov_mae_degrees']:.3f}deg")
             if val_metrics["total"] < best_val_loss:
                 best_val_loss = val_metrics["total"]
 

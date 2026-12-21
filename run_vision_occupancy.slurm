@@ -35,8 +35,11 @@ which python
 python --version
 
 echo "Starting occupancy training..."
+LAMBDA_FOV="${LAMBDA_FOV:-1.0}"
+echo "FOV loss weight: $LAMBDA_FOV"
 srun python -u train_vision.py \
     --stage occupancy \
+    --lambda-fov "$LAMBDA_FOV" \
     --epochs 200 \
     --batch-size 16 \
     --lr 5e-4 \
