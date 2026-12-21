@@ -7,7 +7,7 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --gpus=1
 #SBATCH -t 12:00:00
-#SBATCH -J vision_occupancy_new_data_3
+#SBATCH -J vision_occupancy_new_data_lmbd_fov_1
 #SBATCH -o logs/%x-%j.out
 #SBATCH -e logs/%x-%j.err
 
@@ -39,10 +39,10 @@ srun python -u train_vision.py \
     --stage occupancy \
     --lambda-fov 1.0 \
     --epochs 200 \
-    --batch-size 8 \
+    --batch-size 4 \
     --lr 5e-4 \
     --img-size 224 \
-    --num-workers 4 \
+    --num-workers 2 \
     --seed 0 \
     --output-dir "runs/slurm_${SLURM_JOB_NAME}_${SLURM_JOB_ID}" \
     2>&1 | tee "runs/slurm_${SLURM_JOB_NAME}_${SLURM_JOB_ID}/train.log"
