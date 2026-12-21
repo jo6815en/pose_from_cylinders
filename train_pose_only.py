@@ -19,7 +19,7 @@ from torch.utils.data import Dataset, DataLoader
 from torch.nn.utils.rnn import pad_sequence
 
 from dataset import SceneTwoPairsDataset
-from losses import relative_pose_loss_2d, fov_regression_loss
+from losses import relative_pose_loss_2d
 from metrics import evaluate_pose
 from model import MatchedPairPoseModel, matched_tokens, has_distinct_centers
 
@@ -88,19 +88,15 @@ def run_epoch(model, loader, device, optimizer=None):
     model.train(optimizer is not None)
     totals = dict(pose=0., translation=0., rotation=0.)
     n = 0
-    fov_total_sum = 0.0
-    for pairs, valid, target, fov_target, _ in loader:
-        pairs, valid, target, fov_target = (pairs.to(device), valid.to(device),
-                                            target.to(device), fov_target.to(device))
+    for pairs, valid, target, _fov_target, _ in loader:
+        pairs, valid, target = pairs.to(device), valid.to(device), target.to(device)
         
         if optimizer is not None:
             optimizer.zero_grad(set_to_none=True)
         
         with torch.set_grad_enabled(optimizer is not None):
-            pred, pred_fov = model(pairs, valid, return_fov=True)
+            pred = model(pairs, valid)
             loss, t_loss, r_loss = relative_pose_loss_2d(pred, target)
-            fov_loss = fov_regression_loss(pred_fov, fov_target)
-            loss = loss + fov_loss
             
             if not torch.isfinite(loss):
                 raise RuntimeError('Nonfinite pose loss')
@@ -113,8 +109,6 @@ def run_epoch(model, loader, device, optimizer=None):
         
         for key, value in zip(totals, (loss, t_loss, r_loss)):
             totals[key] += value.detach().item() * len(target)
-        fov_total_sum += fov_loss.detach().item() * len(target)
-    totals['fov'] = fov_total_sum / max(n, 1)
     return {key: value / n for key, value in totals.items()}
 
 
@@ -189,10 +183,10 @@ def main():
         return loader
 
     if args.eval_only:
-        load_result = model.load_state_dict(checkpoint['model_state_dict'], strict=False)
-        if load_result.unexpected_keys or set(load_result.missing_keys) - {
-            'fov_head.0.weight', 'fov_head.0.bias', 'fov_head.2.weight', 'fov_head.2.bias'
-        }:
+        state = {k: v for k, v in checkpoint['model_state_dict'].items()
+                 if not k.startswith('fov_head.')}
+        load_result = model.load_state_dict(state, strict=False)
+        if load_result.unexpected_keys or load_result.missing_keys:
             raise ValueError(f'Checkpoint/model key mismatch: {load_result}')
         print('Checkpoint epoch:', checkpoint['epoch'])
         loader = make_loader(args.split, False)
@@ -208,8 +202,8 @@ def main():
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.05)
     ckpt_dir = output / 'checkpoints'
     ckpt_dir.mkdir(exist_ok=True)
-    history = {key: [] for key in ('epoch', 'pose', 'translation', 'rotation', 'fov',
-                                  'val_epoch', 'val_pose', 'val_translation', 'val_rotation', 'val_fov')}
+    history = {key: [] for key in ('epoch', 'pose', 'translation', 'rotation',
+                                  'val_epoch', 'val_pose', 'val_translation', 'val_rotation')}
     best = float('inf')
     for epoch in range(1, args.epochs + 1):
         start = time.perf_counter()

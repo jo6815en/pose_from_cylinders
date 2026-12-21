@@ -576,7 +576,7 @@ def evaluate_pose(
             safe_mask = pair_mask.clone()
             safe_mask[~safe_mask.any(dim=1), 0] = True
 
-            pose_pred, fov_pred = base_model.pose_head(tokens, safe_mask, return_fov=True)
+            pose_pred = base_model.pose_head(tokens, safe_mask)
             pose_pred = torch.where(
                 pose_valid.unsqueeze(-1),
                 pose_pred,

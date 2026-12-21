@@ -670,14 +670,11 @@ class MatchedPairPoseModel(nn.Module):
         self.pose_head = nn.Sequential(
             nn.Linear(embed_dim, embed_dim), nn.GELU(), nn.Linear(embed_dim, 4),
         )
-        self.fov_head = nn.Sequential(
-            nn.Linear(embed_dim, embed_dim // 2), nn.GELU(), nn.Linear(embed_dim // 2, 1),
-        )
         nn.init.normal_(self.pose_head[-1].weight, std=0.001)
         with torch.no_grad():
             self.pose_head[-1].bias.copy_(torch.tensor([1., 0., 0., 1.]))
 
-    def forward(self, pairs, valid, return_fov=False):
+    def forward(self, pairs, valid):
         # valid: [batch, max_pairs], True only for real cylinder pairs.
         x = self.token_mlp(pairs.float() / self.input_scale)
         x = self.norm(self.blocks(x, src_key_padding_mask=~valid))
@@ -688,11 +685,7 @@ class MatchedPairPoseModel(nn.Module):
             F.normalize(raw[:, :2], dim=-1, eps=1e-6),
             F.normalize(raw[:, 2:], dim=-1, eps=1e-6),
         ], dim=-1)
-        if not return_fov:
-            return pose
-        # Restrict predictions to a physically meaningful horizontal FOV.
-        fov_degrees = 1.0 + 178.0 * torch.sigmoid(self.fov_head(pooled).squeeze(-1))
-        return pose, fov_degrees
+        return pose
 
 
 class PairImageCylinderModel(nn.Module):
@@ -804,7 +797,7 @@ class PairImageCylinderModel(nn.Module):
             # No all-masked attention: mask a dummy token in otherwise empty rows.
             safe = valid.clone()
             safe[~safe.any(dim=1), 0] = True
-            pose, _ = self.pose_head(tokens, safe, return_fov=True)
+            pose = self.pose_head(tokens, safe)
             pose = torch.where(eligible.unsqueeze(-1), pose, torch.zeros_like(pose))
             auxiliary = dict(pair_tokens=tokens, pair_mask=valid,
                              match_indices=indices, pose_valid=eligible,
@@ -870,20 +863,21 @@ class PairImageCylinderModel(nn.Module):
         self.load_pose_state_dict_compatible(state)
 
     def load_pose_state_dict_compatible(self, state):
+        # Older pose-only checkpoints included an unused auxiliary FOV head.
+        state = {k: v for k, v in state.items() if not k.startswith("fov_head.")}
         result = self.pose_head.load_state_dict(state, strict=False)
-        allowed_missing = {"fov_head.0.weight", "fov_head.0.bias",
-                           "fov_head.2.weight", "fov_head.2.bias"}
-        if result.unexpected_keys or set(result.missing_keys) - allowed_missing:
+        if result.unexpected_keys or result.missing_keys:
             raise ValueError(
                 f"Pose checkpoint keys do not match model: missing={result.missing_keys}, "
                 f"unexpected={result.unexpected_keys}"
             )
 
     def load_full_state_dict_compatible(self, state):
+        # Older pose-only heads carried an auxiliary FOV head; the image-level
+        # FOV estimator is the one used by the joint image model.
+        state = {k: v for k, v in state.items() if not k.startswith("pose_head.fov_head.")}
         result = self.load_state_dict(state, strict=False)
-        allowed_missing = {"pose_head.fov_head.0.weight", "pose_head.fov_head.0.bias",
-                           "pose_head.fov_head.2.weight", "pose_head.fov_head.2.bias",
-                           "image_fov_head.0.weight", "image_fov_head.0.bias",
+        allowed_missing = {"image_fov_head.0.weight", "image_fov_head.0.bias",
                            "image_fov_head.2.weight", "image_fov_head.2.bias"}
         if result.unexpected_keys or set(result.missing_keys) - allowed_missing:
             raise ValueError(
