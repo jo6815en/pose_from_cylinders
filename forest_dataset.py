@@ -9,6 +9,21 @@ from torchvision import transforms
 from augmentations import build_eval_transform
 
 
+def _read_scene_fov(pairs, poses_path, required=False):
+    """Read the scene FOV stored on one pose record in a pose JSON list."""
+    values = [float(pair["scene_fov_degrees"]) for pair in pairs
+              if "scene_fov_degrees" in pair]
+    if not values:
+        if required:
+            raise ValueError(f"No scene_fov_degrees found in {poses_path}")
+        return None
+    if any(not 0.0 < value < 180.0 for value in values):
+        raise ValueError(f"Invalid scene FOV in {poses_path}: {values}")
+    if any(abs(value - values[0]) > 1e-6 for value in values[1:]):
+        raise ValueError(f"Conflicting scene FOV values in {poses_path}: {values}")
+    return values[0]
+
+
 def colmap_transform_to_pose_2d(T_ab):
     """Convert COLMAP A-to-B transforms to [forward, left, sin(yaw), cos(yaw)].
 
@@ -55,6 +70,7 @@ class ForestPairDataset(Dataset):
         transform=None,
         return_names=False,
         poses_file="relative_poses.json",
+        return_fov=False,
     ):
         self.dataset_dir = Path(dataset_dir)
         self.image_dir = self.dataset_dir / "images"
@@ -67,6 +83,8 @@ class ForestPairDataset(Dataset):
 
         if not isinstance(self.pairs, list):
             raise ValueError(f"Expected a list of image pairs in {poses_path}")
+        self.return_fov = return_fov
+        self.fov_degrees = _read_scene_fov(self.pairs, poses_path, required=return_fov)
 
         self.transform = transform or transforms.ToTensor()
 
@@ -104,14 +122,20 @@ class ForestPairDataset(Dataset):
             )
 
         if self.return_names:
-            return {
+            result = {
                 "image_a": image_a,
                 "image_b": image_b,
                 "T_ab": T_ab,
                 "image_a_name": image_a_name,
                 "image_b_name": image_b_name,
             }
-        return image_a, image_b, T_ab
+            if self.return_fov:
+                result["fov_degrees"] = torch.tensor(self.fov_degrees, dtype=torch.float32)
+            return result
+        result = (image_a, image_b, T_ab)
+        if self.return_fov:
+            return (*result, torch.tensor(self.fov_degrees, dtype=torch.float32))
+        return result
 
 
 class ForestConsistencyDataset(Dataset):
@@ -123,6 +147,7 @@ class ForestConsistencyDataset(Dataset):
         poses_file = self.root / f"relative_poses_stride_{stride}.json"
         with open(poses_file, "r", encoding="utf-8") as f:
             pairs = json.load(f)
+        self.fov_degrees = _read_scene_fov(pairs, poses_file)
         # Each pair contributes its two images. Duplicates are harmless and
         # retain the complete image set used by the pair dataset.
         self.image_names = [name for pair in pairs for name in

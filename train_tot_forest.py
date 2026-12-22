@@ -371,6 +371,7 @@ if FOREST_ENABLED:
         dataset_dir=forest_train_dir,
         poses_file=forest_train_poses,
         transform=build_eval_transform(IMG_SIZE),
+        return_fov=True,
     )
     forest_train_loader = DataLoader(
         forest_train_dataset, batch_size=FOREST_BATCH_SIZE, shuffle=True, num_workers=0,
@@ -571,6 +572,7 @@ history = {
         "forest_sinkhorn_loss",
         "forest_radius_loss",
         "forest_pose_loss",
+        "forest_fov_loss",
         "sinkhorn_matches_per_sample",
         "pose_loss",
         "translation_loss",
@@ -628,6 +630,7 @@ if resume_checkpoint is not None:
 
 history.setdefault("forest_sinkhorn_loss", [float("nan")] * len(history.get("epoch", [])))
 history.setdefault("forest_pose_loss", [float("nan")] * len(history.get("epoch", [])))
+history.setdefault("forest_fov_loss", [float("nan")] * len(history.get("epoch", [])))
 history.setdefault("sinkhorn_matches_per_sample", [float("nan")] * len(history.get("epoch", [])))
 history.setdefault("val_sinkhorn_matches_per_sample", [float("nan")] * len(history.get("val_epoch", [])))
 
@@ -678,6 +681,7 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
         "forest_sinkhorn": torch.zeros((), device=device),
         "forest_radius": torch.zeros((), device=device),
         "forest_pose": torch.zeros((), device=device),
+        "forest_fov": torch.zeros((), device=device),
         "pose": torch.zeros((), device=device),
         "translation": torch.zeros((), device=device),
         "rotation": torch.zeros((), device=device),
@@ -694,7 +698,7 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
             except StopIteration:
                 forest_iterator = iter(forest_train_loader)
                 forest_batch = next(forest_iterator)
-            img_a_forest, img_b_forest, forest_T_ab = move_batch_to_device(forest_batch, device)
+            img_a_forest, img_b_forest, forest_T_ab, forest_fov = move_batch_to_device(forest_batch, device)
             forest_pose_gt = colmap_transform_to_pose_2d(forest_T_ab)
 
         #with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
@@ -788,21 +792,26 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
             forest_sinkhorn_loss = pred_vision_a.new_zeros(())
             forest_radius_loss = pred_vision_a.new_zeros(())
             forest_pose_loss = pred_vision_a.new_zeros(())
+            forest_fov_loss = pred_vision_a.new_zeros(())
             if forest_batch is not None:
                 forest_pred_a, forest_pred_b, forest_pose, forest_pose_info = model(
                     img_a_forest, img_b_forest, compute_pose=True,
                     matching_mode="predicted", occ_thresh=OCC_THRESH,
                     return_pose_inputs=True,
+                    target_fov_degrees=forest_fov,
                 )
                 forest_pose_loss, _, _ = masked_relative_pose_loss_2d(
                     forest_pose, forest_pose_gt, forest_pose_info["pose_valid"],
                     t_weight=1.0, r_weight=1.0,
                 )
+                forest_fov_loss = fov_regression_loss(
+                    forest_pose_info["estimated_fov_degrees"], forest_fov
+                )
                 forest_sinkhorn_loss = matched_reprojection_loss_2d(
                     forest_pred_a.float(), pred_vision_b=forest_pred_b.float(),
                     relative_pose_pred=forest_pose.float(), occ_thresh=OCC_THRESH,
                     matching_pose=forest_pose_gt.float(),
-                    fov_degrees=FOV_DEGREES, matching_mode="sinkhorn",
+                    fov_degrees=forest_fov, matching_mode="sinkhorn",
                 )
                 forest_radius_loss = matched_radius_consistency_loss(
                     forest_pred_a.float(),
@@ -810,15 +819,17 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
                     relative_pose_pred=forest_pose.float(),
                     matching_pose=forest_pose_gt.float(),
                     occ_thresh=OCC_THRESH,
-                    fov_degrees=FOV_DEGREES,
+                    fov_degrees=forest_fov,
                     matching_mode="sinkhorn",
                 )
                 loss = (loss + LAMBDA_POSE * forest_pose_loss
+                        + LAMBDA_FOV * forest_fov_loss
                         + LAMBDA_SINKHORN * forest_sinkhorn_loss
                         + LAMBDA_FOREST_RADIUS * forest_radius_loss)
         objective = (LAMBDA_POSE * pose_total + LAMBDA_FOV * fov_total) if pose_objective_only else loss
         if forest_batch is not None and pose_objective_only:
             objective = (objective + LAMBDA_POSE * forest_pose_loss
+                         + LAMBDA_FOV * forest_fov_loss
                          + LAMBDA_SINKHORN * forest_sinkhorn_loss
                          + LAMBDA_FOREST_RADIUS * forest_radius_loss)
         valid_pose = pose_info["pose_valid"] & (pose_ab[:, :2].norm(dim=-1) > 1e-06)
@@ -845,6 +856,7 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
         train_totals["forest_sinkhorn"] += forest_sinkhorn_loss.detach()
         train_totals["forest_radius"] += forest_radius_loss.detach()
         train_totals["forest_pose"] += forest_pose_loss.detach()
+        train_totals["forest_fov"] += forest_fov_loss.detach()
         train_totals["pose"] += pose_total.detach()
         train_totals["translation"] += t_loss.detach()
         train_totals["rotation"] += r_loss.detach()
@@ -877,6 +889,7 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
         "forest_sinkhorn_loss": "forest_sinkhorn",
         "forest_radius_loss": "forest_radius",
         "forest_pose_loss": "forest_pose",
+        "forest_fov_loss": "forest_fov",
         "sinkhorn_matches_per_sample": "sinkhorn_matches_per_sample",
         "pose_loss": "pose",
         "translation_loss": "translation",
@@ -904,6 +917,7 @@ for epoch in range(START_EPOCH + 1, NUM_EPOCHS + 1):
         f"(actual {pred_match_batches / max(len(train_loader), 1):.2f})"
         f" | forest_sinkhorn={train_metrics['forest_sinkhorn']:.4f}"
         f" | forest_radius={train_metrics['forest_radius']:.4f}"
+        f" | forest_fov={train_metrics['forest_fov']:.6f}"
     )
 
     improved = improved_adapt = improved_pose = False
