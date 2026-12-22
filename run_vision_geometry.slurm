@@ -5,10 +5,10 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
-#SBATCH --mem=24G
+#SBATCH --mem=32G
 #SBATCH --gpus=1
 #SBATCH -t 12:00:00
-#SBATCH -J vision_geometry_224_2
+#SBATCH -J vision_geometry_new_data
 #SBATCH -o logs/%x-%j.out
 #SBATCH -e logs/%x-%j.err
 
@@ -36,12 +36,10 @@ which python
 python --version
 
 echo "Starting geometry training..."
-LAMBDA_FOV="${LAMBDA_FOV:-1.0}"
-echo "FOV loss weight: $LAMBDA_FOV"
 srun python -u train_vision.py \
     --stage geometry \
-    --lambda-fov "$LAMBDA_FOV" \
-    --init-checkpoint runs/slurm_vision_occupancy_224_2_5654301/checkpoints/best_vision.pt \
+    --lambda-fov 5.0 \
+    --init-checkpoint runs/slurm_vision_occupancy_new_data_lmbd_fov_5_7085913/checkpoints/best_vision.pt \
     --lambda-occ 10.0 \
     --lambda-radius 10.0 \
     --lambda-depth 5.0 \
