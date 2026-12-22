@@ -5,9 +5,10 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
+#SBATCH --mem=24G
 #SBATCH --gpus=1
 #SBATCH -t 12:00:00
-#SBATCH -J vision_occupancy_new_data_lmbd_fov_1
+#SBATCH -J vision_occupancy_new_data_lmbd_fov_5
 #SBATCH -o logs/%x-%j.out
 #SBATCH -e logs/%x-%j.err
 
@@ -37,7 +38,7 @@ python --version
 echo "Starting occupancy training..."
 srun python -u train_vision.py \
     --stage occupancy \
-    --lambda-fov 1.0 \
+    --lambda-fov 5.0 \
     --epochs 200 \
     --batch-size 4 \
     --lr 5e-4 \
