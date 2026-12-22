@@ -60,9 +60,11 @@ class SceneTwoPairsDataset(Dataset):
             self.transform = transform
 
         self.samples: List[_Sample] = []
+        scene_diagnostics = []
         for scene_dir in sorted(self.root_dir.glob("scene_*")):
             label_file = scene_dir / "labels.json"
             if not label_file.exists():
+                scene_diagnostics.append(f"{scene_dir.name}: labels.json saknas")
                 continue
 
             with open(label_file, "r", encoding="utf-8") as f:
@@ -107,12 +109,23 @@ class SceneTwoPairsDataset(Dataset):
             if not 0.0 < fov < 180.0:
                 raise ValueError(f"Invalid horizontal FOV {fov} in scene {scene_dir}")
 
+            record_count = len(images)
+            first_record_keys = sorted(images[0]) if images and isinstance(images[0], dict) else []
             images = [im for im in images if self._record_has_fields(im)]
             if len(images) >= 2:
                 self.samples.append(_Sample(scene_dir, images, cylinders, fov))
+            else:
+                scene_diagnostics.append(
+                    f"{scene_dir.name}: bildposter={record_count}, giltiga={len(images)}, "
+                    f"första postens fält={first_record_keys}"
+                )
 
         if not self.samples:
-            raise ValueError(f"Inga scener med minst två giltiga bilder hittades i {self.root_dir}")
+            details = "; ".join(scene_diagnostics[:5]) or "inga scene_*-kataloger hittades"
+            raise ValueError(
+                f"Inga scener med minst två giltiga bilder hittades i {self.root_dir}. "
+                f"Scenexempel: {details}"
+            )
 
         if self.shuffle_pairs:
             random.shuffle(self.samples)

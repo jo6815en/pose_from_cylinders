@@ -5,6 +5,7 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
+#SBATCH --mem=24G
 #SBATCH --gpus=1
 #SBATCH -t 24:00:00
 #SBATCH -J train_tot_forest_with_GT_radius_loss_forest

@@ -5,6 +5,7 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
+#SBATCH --mem=24G
 #SBATCH --gpus=1
 #SBATCH -t 12:00:00
 #SBATCH -J vision_semi_2

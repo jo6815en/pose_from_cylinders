@@ -48,13 +48,12 @@ srun python -u train_pose_only.py \
     2>&1 | tee "$RUN_DIR/train.log"
 
 echo "Training finished. Evaluating best.pt on testdataset..."
-srun python -u train_pose_only.py \
+srun python -u eval_pose.py \
     --data-dir /nobackup/proj/disk/midlevel_representations/personal/johanna/data \
-    --eval-only \
     --checkpoint "$RUN_DIR/checkpoints/best.pt" \
     --split testdataset \
     --batch-size 16 \
-    --output-dir "$EVAL_DIR" \
+    --output-json "$EVAL_DIR/pose_metrics.json" \
     2>&1 | tee "$EVAL_DIR/test_best_pose.log"
 
 echo "Evaluation finished: $EVAL_DIR/test_best_pose.log"
