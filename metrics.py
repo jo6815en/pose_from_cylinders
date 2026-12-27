@@ -120,9 +120,11 @@ def evaluate_vision(
     depth_pred_all = []
 
     for batch in loader:
+        # SceneTwoPairsDataset may append the per-scene FOV when
+        # return_fov=True. Vision metrics do not need that target.
         img_a, vision_a, img_b, vision_b, _ = [
             x.to(device, non_blocking=True)
-            for x in batch
+            for x in batch[:5]
         ]
 
         if supports_compute_pose:

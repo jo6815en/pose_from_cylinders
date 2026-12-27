@@ -5,7 +5,7 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
-#SBATCH --mem=24G
+#SBATCH --mem=32G
 #SBATCH --gpus=1
 #SBATCH -t 12:00:00
 #SBATCH -J vision_semi_2
@@ -39,7 +39,7 @@ python --version
 echo "Starting semi-supervised vision training..."
 srun python -u train_vision_semi.py \
     --stage geometry \
-    --init-checkpoint runs/slurm_vision_geometry_224_2_5658352/checkpoints/best_vision.pt \
+    --init-checkpoint runs/slurm_vision_geometry_new_data_7121176/checkpoints/best_vision.pt \
     --forest-dir ../data/forestdataset/skrylle \
     --forest-stride 1 \
     --img-size 224 \
