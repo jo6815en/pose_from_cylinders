@@ -8,7 +8,7 @@
 #SBATCH --mem=32G
 #SBATCH --gpus=1
 #SBATCH -t 12:00:00
-#SBATCH -J vision_semi_2
+#SBATCH -J vision_semi_new_data
 #SBATCH -o logs/%x-%j.out
 #SBATCH -e logs/%x-%j.err
 
