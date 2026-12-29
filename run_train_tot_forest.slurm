@@ -5,10 +5,10 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
-#SBATCH --mem=24G
+#SBATCH --mem=32G
 #SBATCH --gpus=1
 #SBATCH -t 24:00:00
-#SBATCH -J train_tot_forest_with_GT_radius_loss_forest
+#SBATCH -J train_tot_forest_new_data
 #SBATCH -o logs/%x-%j.out
 #SBATCH -e logs/%x-%j.err
 
@@ -27,7 +27,7 @@ conda activate /home/johanna/.conda-hpc/el9_gh200/envs/pose_cylinders
 
 # Override these when submitting if you want to use different input checkpoints.
 DATA_DIR="${DATA_DIR:-/nobackup/proj/disk/midlevel_representations/personal/johanna/data}"
-VISION_CHECKPOINT="${VISION_CHECKPOINT:-runs/slurm_vision_semi_5832675/checkpoints/best.pt}"
+VISION_CHECKPOINT="${VISION_CHECKPOINT:-runs/slurm_vision_semi_new_data_7436562/checkpoints/latest.pt}"
 POSE_CHECKPOINT="${POSE_CHECKPOINT:-runs/slurm_pose_only_new_loss_6821318/checkpoints/best.pt}"
 
 echo "Host: $(hostname)"
