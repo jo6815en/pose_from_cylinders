@@ -22,6 +22,7 @@ from dataset import SceneTwoPairsDataset
 from losses import relative_pose_loss_2d
 from metrics import evaluate_pose
 from model import MatchedPairPoseModel, matched_tokens, has_distinct_centers
+from utils import predict_pose_batch
 
 
 class MatchedCylinderDataset(Dataset):
@@ -112,12 +113,6 @@ def run_epoch(model, loader, device, optimizer=None):
     return {key: value / n for key, value in totals.items()}
 
 
-def predict_pose_only_batch(model, batch, device):
-    pairs, valid, target, _, original_indices = batch
-    pred = model(pairs.to(device, non_blocking=True), valid.to(device, non_blocking=True))
-    return pred, target, original_indices
-
-
 def model_config(args):
     return {key: getattr(args, key) for key in (
         'embed_dim', 'num_heads', 'depth', 'dropout', 'fov_degrees',
@@ -191,7 +186,7 @@ def main():
         print('Checkpoint epoch:', checkpoint['epoch'])
         loader = make_loader(args.split, False)
         result = evaluate_pose(
-            model, loader, device, predict_batch=predict_pose_only_batch
+            model, loader, device, predict_batch=predict_pose_batch
         )
         with (output / 'pose_metrics.json').open('w') as f:
             json.dump({key: value for key, value in result.items()

@@ -77,25 +77,14 @@ def main():
     import torch
     from augmentations import build_eval_transform
     from dataset import SceneTwoPairsDataset
-    from model import PairImageCylinderModel
+    from utils import load_inference_model
 
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
-    # Load only your own trusted training checkpoints.
-    saved = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
-    if "model_state_dict" not in saved or "args" not in saved:
-        parser.error("Expected a train_vision checkpoint with model_state_dict and args")
-    cfg = saved["args"]
-    keys = ("img_size", "patch_size", "embed_dim", "depth", "num_heads",
-            "num_bins", "dropout")
-    missing = [key for key in keys if key not in cfg]
-    if missing:
-        parser.error(f"Checkpoint args missing: {missing}")
-    model = PairImageCylinderModel(
-        **{key: cfg[key] for key in keys}, in_chans=3,
-    )
-    model.load_full_state_dict_compatible(saved["model_state_dict"])
-    model.to(device).eval()
-    del saved
+    loaded = load_inference_model(args.checkpoint, device)
+    if not loaded.has_vision_model:
+        parser.error("Checkpoint does not contain an image vision model")
+    cfg = loaded.training_args
+    model = loaded.model
 
     dataset = SceneTwoPairsDataset(
         root_dir=os.path.join(args.data_dir, "testdataset"),

@@ -8,14 +8,7 @@ from torch.utils.data import DataLoader
 
 from dataset import SceneTwoPairsDataset
 from metrics import evaluate_vision
-from model import PairImageCylinderModel
-
-
-class VisionOnlyModel(PairImageCylinderModel):
-    # Also supports an older evaluate_vision that calls model(img_a, img_b).
-    def forward(self, img_a, img_b, **kwargs):
-        kwargs["compute_pose"] = False
-        return super().forward(img_a, img_b, **kwargs)
+from utils import load_inference_model
 
 
 def main():
@@ -36,22 +29,12 @@ def main():
         parser.error("Require 0 <= --occ-threshold <= 1")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
-    cfg = checkpoint.get("args", {})
-    model = VisionOnlyModel(
-        img_size=cfg.get("img_size", 128),
-        patch_size=tuple(cfg.get("patch_size", (16, 4))),
-        in_chans=3,
-        embed_dim=cfg.get("embed_dim", 192),
-        depth=cfg.get("depth", 4),
-        num_heads=cfg.get("num_heads", 4),
-        num_bins=cfg.get("num_bins", 128),
-        dropout=cfg.get("dropout", 0.1),
-        fov_degrees=cfg.get("fov_degrees", 90.0),
-    )
-    # Load only the vision modules; no trained pose checkpoint is needed.
-    model.load_vision_checkpoint(args.checkpoint)
-    model.to(device).eval()
+    loaded = load_inference_model(args.checkpoint, device)
+    checkpoint = loaded.checkpoint
+    cfg = loaded.training_args
+    model = loaded.model
+    if not loaded.has_vision_model:
+        parser.error("Checkpoint does not contain an image vision model")
 
     # Same deterministic preprocessing as the inference notebook.
     dataset = SceneTwoPairsDataset(

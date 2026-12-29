@@ -1,7 +1,9 @@
+from dataclasses import dataclass
+
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.patches import Rectangle
 import torch
+from matplotlib.patches import Rectangle
 
 
 def move_batch_to_device(batch, device):
@@ -17,6 +19,143 @@ def save_checkpoint(path, model, optimizer, history, epoch, val_metrics):
         "val_metrics": val_metrics,
         "history": history,
     }, path)
+
+
+@dataclass
+class LoadedInferenceModel:
+    """Model and checkpoint metadata returned by :func:`load_inference_model`."""
+
+    model: torch.nn.Module
+    model_kwargs: dict
+    checkpoint: dict
+    training_args: dict
+    is_vision_checkpoint: bool
+    is_pose_only_checkpoint: bool
+    has_trained_pose: bool
+    has_vision_model: bool
+
+
+def load_inference_model(checkpoint_path, device, reload_model=False):
+    """Load a pose-only, vision-pretrained, or joint model checkpoint.
+
+    ``reload_model`` is useful in notebooks after editing ``model.py``. Normal
+    scripts should leave it false so existing model imports keep their class
+    identity.
+    """
+    import importlib
+    import model as model_module
+
+    if reload_model:
+        model_module = importlib.reload(model_module)
+
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    training_args = checkpoint.get("args", {})
+    state = checkpoint["model_state_dict"]
+    training_stage = checkpoint.get("training_stage", "")
+    is_vision_checkpoint = training_stage.startswith("vision_")
+    is_pose_only_checkpoint = (
+        "token_mlp.0.weight" in state
+        and "pose_head.token_mlp.0.weight" not in state
+    )
+    has_trained_pose = is_pose_only_checkpoint or (
+        not is_vision_checkpoint and "pose_head.token_mlp.0.weight" in state
+    )
+    has_vision_model = not is_pose_only_checkpoint
+
+    if is_pose_only_checkpoint:
+        model_kwargs = checkpoint["model_config"]
+        model = model_module.MatchedPairPoseModel(**model_kwargs)
+        pose_state = {
+            key: value for key, value in state.items()
+            if not key.startswith("fov_head.")
+        }
+        model.load_state_dict(pose_state)
+    else:
+        model_kwargs = dict(
+            img_size=training_args.get("img_size", 128),
+            patch_size=tuple(training_args.get("patch_size", (16, 4))),
+            in_chans=3,
+            embed_dim=training_args.get("embed_dim", 192),
+            depth=training_args.get("depth", 4),
+            num_heads=training_args.get("num_heads", 4),
+            num_bins=training_args.get("num_bins", 128),
+            dropout=training_args.get("dropout", 0.1),
+            fov_degrees=training_args.get("fov_degrees", 90.0),
+        )
+        if has_trained_pose:
+            scale = state["pose_head.input_scale"]
+            model_kwargs.update(
+                pose_embed_dim=state["pose_head.token_mlp.0.weight"].shape[0],
+                pose_num_heads=training_args.get("pose_num_heads", 4),
+                pose_depth=len({
+                    key.split(".")[3] for key in state
+                    if key.startswith("pose_head.blocks.layers.")
+                }),
+                pose_dropout=training_args.get("pose_dropout", 0.1),
+                fov_degrees=float(scale[0]) * 360 / np.pi,
+                radius_scale=float(scale[1]),
+                distance_scale=float(scale[2]),
+            )
+        model = model_module.PairImageCylinderModel(**model_kwargs)
+        if is_vision_checkpoint:
+            vision_prefixes = (
+                "backbone.", "vision_head.", "corr_decoder.", "image_fov_head."
+            )
+            vision_state = {
+                key: value for key, value in state.items()
+                if key.startswith(vision_prefixes)
+            }
+            expected = {
+                key for key in model.state_dict()
+                if key.startswith(vision_prefixes)
+            }
+            allowed_missing = {
+                key for key in expected if key.startswith("image_fov_head.")
+            }
+            if (
+                set(vision_state) - expected
+                or expected - set(vision_state) - allowed_missing
+            ):
+                raise ValueError(
+                    "Vision checkpoint does not match the model's vision modules."
+                )
+            model.load_state_dict(vision_state, strict=False)
+        else:
+            model.load_full_state_dict_compatible(state)
+
+    model = model.to(device).eval()
+    return LoadedInferenceModel(
+        model=model,
+        model_kwargs=model_kwargs,
+        checkpoint=checkpoint,
+        training_args=training_args,
+        is_vision_checkpoint=is_vision_checkpoint,
+        is_pose_only_checkpoint=is_pose_only_checkpoint,
+        has_trained_pose=has_trained_pose,
+        has_vision_model=has_vision_model,
+    )
+
+
+def predict_pose_batch(
+    model,
+    batch,
+    device,
+    model_input_indices=(0, 1),
+    target_index=2,
+    sample_indices_index=4,
+):
+    """Adapt a tuple batch to ``metrics.evaluate_pose``'s custom predictor.
+
+    The selected batch entries are passed to ``model`` as positional inputs.
+    By default this supports ``MatchedCylinderDataset`` batches shaped as
+    ``(pairs, valid, target, fov, original_indices)``.
+    """
+    model_inputs = [
+        batch[index].to(device, non_blocking=True)
+        for index in model_input_indices
+    ]
+    prediction = model(*model_inputs)
+    return prediction, batch[target_index], batch[sample_indices_index]
 
 def pose_to_xy_yaw(pose):
     """
@@ -318,3 +457,156 @@ def plot_estimated_cylinders_on_images(
     plt.show()
 
     return fig, axes
+
+
+def build_inference_loaders(
+    test_dataset,
+    training_args,
+    img_size,
+    batch_size,
+    is_pose_only_checkpoint,
+    pose_model_kwargs,
+    vision_on_gt_pose_subset=False,
+):
+    """Build the inference notebook's test loaders for vision and pose."""
+    from torch.utils.data import DataLoader, Subset
+    from dataset import SceneTwoPairsDataset
+    from model import gt_bin_matches
+    from train_pose_only import MatchedCylinderDataset, collate_pairs
+
+    gt_occ_threshold = training_args.get("occ_thresh", 0.5)
+    if is_pose_only_checkpoint:
+        pose_dataset = MatchedCylinderDataset(
+            test_dataset, pose_model_kwargs["fov_degrees"], gt_occ_threshold
+        )
+        infer_loader = DataLoader(
+            pose_dataset,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=0,
+            collate_fn=collate_pairs,
+        )
+        print("Pose-only eligible test pairs:", len(pose_dataset))
+        return infer_loader, None
+
+    infer_dataset = SceneTwoPairsDataset(
+        root_dir=str(test_dataset),
+        image_size=training_args.get("img_size", img_size),
+        return_two_pairs=False,
+        random_pair=False,
+        return_fov=True,
+    )
+    infer_loader = DataLoader(
+        infer_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=0,
+    )
+
+    pose_subset_indices = []
+    for sample_index, sample in enumerate(infer_dataset.samples):
+        record_a, record_b = sample.images[:2]
+        gt_a = torch.as_tensor(record_a["vision"], dtype=torch.float32)
+        gt_b = torch.as_tensor(record_b["vision"], dtype=torch.float32)
+        matches = gt_bin_matches(
+            gt_a.unsqueeze(0), gt_b.unsqueeze(0), gt_occ_threshold
+        )[0]
+        if len(matches) < 2:
+            continue
+        pose = infer_dataset._relative_pose_2d(
+            record_a["camera"], record_b["camera"]
+        )
+        if not torch.isfinite(pose).all():
+            raise ValueError(f"Nonfinite GT pose in sample {sample_index}")
+        if pose[:2].norm() > 1e-6:
+            pose_subset_indices.append(sample_index)
+
+    vision_loader = (
+        DataLoader(
+            Subset(infer_dataset, pose_subset_indices),
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=0,
+        )
+        if vision_on_gt_pose_subset else infer_loader
+    )
+    print("Inference dataset size:", len(infer_dataset))
+    print("GT-eligible pose pairs:", len(pose_subset_indices))
+    print(
+        "Vision evaluated on:",
+        "GT pose subset" if vision_on_gt_pose_subset else "all pairs",
+    )
+    return infer_loader, vision_loader
+
+
+def visualize_forest_pair(
+    model,
+    dataset_dir,
+    stride,
+    sample_idx,
+    image_size,
+    device,
+    occ_threshold,
+    pose_threshold=None,
+    show_pose=False,
+    show_text=False,
+):
+    """Predict and plot cylinders for one forest pair, optionally comparing pose."""
+    from torchvision import transforms
+    from forest_dataset import ForestPairDataset, colmap_transform_to_pose_2d
+
+    dataset = ForestPairDataset(
+        dataset_dir=dataset_dir,
+        poses_file=f"relative_poses_stride_{stride}.json",
+        transform=transforms.Compose([
+            transforms.Resize((image_size, image_size)),
+            transforms.ToTensor(),
+        ]),
+        return_names=True,
+    )
+    if not 0 <= sample_idx < len(dataset):
+        raise IndexError("sample_idx is outside the selected forest dataset")
+
+    sample = dataset[sample_idx]
+    image_a = sample["image_a"].unsqueeze(0).to(device)
+    image_b = sample["image_b"].unsqueeze(0).to(device)
+    model.eval()
+    with torch.inference_mode():
+        vision_a, vision_b, _ = model(
+            image_a, image_b, compute_pose=False, return_corr=False,
+        )
+
+    plot_estimated_cylinders_on_images(
+        [image_a[0], image_b[0]],
+        [vision_a[0], vision_b[0]],
+        titles=[f"A: {sample['image_a_name']}", f"B: {sample['image_b_name']}"],
+        occ_threshold=occ_threshold,
+        flip_x=False,
+    )
+    title = (
+        f"Snoge stride {stride}, pair {sample_idx}: "
+        f"{sample['image_a_name']} → {sample['image_b_name']}"
+    )
+    show_image_pair(image_a[0], image_b[0], title=title)
+
+    result = {"sample": sample, "vision_a": vision_a[0], "vision_b": vision_b[0]}
+    if show_pose:
+        if pose_threshold is None:
+            pose_threshold = occ_threshold
+        gt_pose = colmap_transform_to_pose_2d(sample["T_ab"])
+        with torch.inference_mode():
+            pred_pose, pose_valid = model.predict_pose_from_images(
+                image_a, image_b, pred_occ_thresh=pose_threshold,
+            )
+        pose_valid = bool(pose_valid[0]) and gt_pose[:2].norm() > 1e-6
+        result["pose_valid"] = pose_valid
+        if pose_valid:
+            pred_pose = pred_pose[0].detach().cpu()
+            result.update(gt_pose=gt_pose, pred_pose=pred_pose)
+            if show_text:
+                print("Snoge GT pose:", pose_to_text(gt_pose))
+                print("Snoge predicted pose:", pose_to_text(pred_pose))
+            plot_relative_pose(gt_pose, pred_pose)
+        else:
+            print("Pose unavailable for the selected Snoge pair.")
+    return result
