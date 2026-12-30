@@ -166,9 +166,16 @@ def pose_to_xy_yaw(pose):
     yaw = np.arctan2(s, c)
     return tx, ty, yaw
 
-def plot_relative_pose(gt_pose, pred_pose):
+def plot_relative_pose(gt_pose, pred_pose, dataset_name=None):
     gt_tx, gt_ty, gt_yaw = pose_to_xy_yaw(gt_pose)
     pr_tx, pr_ty, pr_yaw = pose_to_xy_yaw(pred_pose)
+
+    gt_translation_norm = np.hypot(gt_tx, gt_ty)
+    pred_translation_norm = np.hypot(pr_tx, pr_ty)
+    if gt_translation_norm > 1e-8 and pred_translation_norm > 1e-8:
+        scale = gt_translation_norm / pred_translation_norm
+        pr_tx *= scale
+        pr_ty *= scale
 
     fig, ax = plt.subplots(figsize=(6, 6))
 
@@ -211,7 +218,10 @@ def plot_relative_pose(gt_pose, pred_pose):
     ax.grid(True, alpha=0.3)
     ax.set_xlabel("x")
     ax.set_ylabel("y")
-    ax.set_title("Relative pose: GT vs prediction")
+    title = "Relative pose: GT vs prediction (prediction scaled to GT distance)"
+    if dataset_name:
+        title += f" ({dataset_name})"
+    ax.set_title(title)
     ax.legend()
     plt.show()
 
@@ -606,7 +616,7 @@ def visualize_forest_pair(
             if show_text:
                 print("Snoge GT pose:", pose_to_text(gt_pose))
                 print("Snoge predicted pose:", pose_to_text(pred_pose))
-            plot_relative_pose(gt_pose, pred_pose)
+            plot_relative_pose(gt_pose, pred_pose, dataset_name=f"Snoge stride {stride}")
         else:
             print("Pose unavailable for the selected Snoge pair.")
     return result
